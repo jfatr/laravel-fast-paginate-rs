@@ -1,0 +1,361 @@
+//! Fast pagination for [laravel-rust](https://docs.rs/laravel-rust) model queries, ported from
+//! [`aaronfrancis/fast-paginate`](https://github.com/aaronfrancis/fast-paginate).
+//!
+//! A page deep into a large table is slow with `limit`/`offset`, because the database reads every
+//! skipped row in full. A *deferred join* pages through the keys alone, which an index can answer,
+//! and then loads the full rows of the page by key:
+//!
+//! ```sql
+//! select "posts"."id" from "posts" where ... order by ... limit 15 offset 15000;
+//! select * from "posts" where ... and "posts"."id" in (?, ?, ...);
+//! ```
+//!
+//! [`FastPaginate::fast_paginate`] and [`FastPaginate::simple_fast_paginate`] return the same
+//! [`Paginator`] and [`SimplePaginator`] that the query's own `paginate` and `simple_paginate`
+//! return, with the same total, page URLs, selected columns, ordering, and loaded relations:
+//!
+//! ```no_run
+//! # use laravel::model::{HasMany, model};
+//! # #[model] pub struct Post { pub id: i64, pub user_id: i64, pub title: String, #[has_many] pub comments: HasMany<Comment> }
+//! # #[model] pub struct Comment { pub id: i64, pub post_id: i64 }
+//! use laravel_fast_paginate::FastPaginate;
+//!
+//! # async fn example() -> laravel::Result<()> {
+//! let posts = Post::query()
+//!     .filter(Post::user_id.eq(1))
+//!     .with(Post::comments)
+//!     .order_by(Post::title)
+//!     .fast_paginate(15)
+//!     .await?;
+//! # Ok(()) }
+//! ```
+//!
+//! A query that the deferred join can't reproduce row for row takes the standard paginator
+//! instead, as the PHP package does: one with a top-level `group by`, `having`, `union`, or
+//! `distinct`, or one that orders by a select alias. So does a page whose row was deleted between
+//! the key query and the model query, so a page never comes back with fewer models than keys.
+
+mod shape;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::future::{Future, IntoFuture};
+use std::pin::Pin;
+
+use laravel::db::{AnyRow, Builder, FromRow};
+use laravel::model::Model;
+use laravel::pagination::{Paginate, Paginator, SimplePaginator};
+
+use crate::shape::Shape;
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Fetch a page, given the page number and the page name to use instead of the request's.
+type Fetch<P> =
+    Box<dyn FnOnce(Option<u64>, Option<String>) -> BoxFuture<laravel::Result<P>> + Send>;
+
+/// The pagination methods that this crate adds to model queries, `fastPaginate` and
+/// `simpleFastPaginate` in the PHP package.
+pub trait FastPaginate<M: Model> {
+    /// Count the matching models, then fetch the requested page of `per_page` models through a
+    /// deferred join: first the page's keys, then the models with those keys.
+    ///
+    /// The result is the [`Paginator`] that [`Builder::paginate`] returns for the same query: the
+    /// same total, page URLs, models in the same order, selected columns, and loaded relations. Like
+    /// `paginate`, it reads the page from the request's `page` query parameter, and
+    /// [`FastPage::page`] and [`FastPage::page_name`] change that.
+    ///
+    /// # Errors
+    ///
+    /// Awaiting the page returns the same errors as [`Builder::paginate`]: the connection can't be
+    /// resolved, a query fails, or a row can't be read into the model.
+    fn fast_paginate(&self, per_page: u64) -> FastPage<Paginator<M>>;
+
+    /// Fetch the requested page of `per_page` models through a deferred join without counting
+    /// every matching model, as [`Builder::simple_paginate`] does.
+    ///
+    /// # Errors
+    ///
+    /// Awaiting the page returns the same errors as [`Builder::simple_paginate`].
+    fn simple_fast_paginate(&self, per_page: u64) -> FastPage<SimplePaginator<M>>;
+}
+
+impl<M: Model> FastPaginate<M> for Builder<M> {
+    #[track_caller]
+    fn fast_paginate(&self, per_page: u64) -> FastPage<Paginator<M>> {
+        let standard = self.paginate(per_page);
+        match Plan::of(self) {
+            Plan::Standard => FastPage::standard(standard),
+            Plan::Deferred { limited } => {
+                let keys = self
+                    .clone()
+                    .select_column(M::META.key)
+                    .paginate::<Key<M::Key>>(per_page);
+                FastPage::deferred(self.clone(), limited, keys, standard)
+            }
+        }
+    }
+
+    #[track_caller]
+    fn simple_fast_paginate(&self, per_page: u64) -> FastPage<SimplePaginator<M>> {
+        let standard = self.simple_paginate(per_page);
+        match Plan::of(self) {
+            Plan::Standard => FastPage::standard(standard),
+            Plan::Deferred { limited } => {
+                let keys = self
+                    .clone()
+                    .select_column(M::META.key)
+                    .simple_paginate::<Key<M::Key>>(per_page);
+                FastPage::deferred(self.clone(), limited, keys, standard)
+            }
+        }
+    }
+}
+
+/// How a query is paginated.
+enum Plan {
+    /// The query's own `paginate`.
+    Standard,
+    /// Keys first, then models. `limited` tells that the query has its own `limit` or `offset`,
+    /// which the second query must not keep.
+    Deferred { limited: bool },
+}
+
+impl Plan {
+    fn of<M>(query: &Builder<M>) -> Self {
+        // A query that doesn't compile fails the same way in the standard paginator.
+        let Ok(sql) = query.to_sql() else {
+            return Self::Standard;
+        };
+        let shape = Shape::of(sql.text());
+        if shape.defers() {
+            Self::Deferred {
+                limited: shape.limited,
+            }
+        } else {
+            Self::Standard
+        }
+    }
+}
+
+/// A page of a [`FastPaginate`] query, which the query fetches when you `.await` it.
+///
+/// It resolves to the same paginator type as the query's own `paginate` or `simple_paginate`.
+#[must_use = "a query does nothing until it runs"]
+pub struct FastPage<P> {
+    page: Option<u64>,
+    name: Option<String>,
+    fetch: Fetch<P>,
+}
+
+impl<P> fmt::Debug for FastPage<P> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FastPage")
+            .field("page", &self.page)
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<P: Send + 'static> FastPage<P> {
+    /// Fetch page `page`, such as a page number from a JSON body, instead of the page that the
+    /// request asks for. Passing `None` fetches the page that the request asks for.
+    pub fn page(mut self, page: impl Into<Option<u64>>) -> Self {
+        self.page = page.into();
+        self
+    }
+
+    /// Read the page number from the query parameter `name` instead of `page`, and write it to
+    /// that parameter in the page URLs.
+    pub fn page_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    fn new(
+        fetch: impl FnOnce(Option<u64>, Option<String>) -> BoxFuture<laravel::Result<P>>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self {
+            page: None,
+            name: None,
+            fetch: Box::new(fetch),
+        }
+    }
+
+    fn standard(standard: Paginate<P>) -> Self
+    where
+        Paginate<P>: Options,
+    {
+        Self::new(move |page, name| Box::pin(standard.options(page, name).into_future()))
+    }
+
+    /// Fetch the page of `keys`, then the models with those keys, and put each model in its key's
+    /// place. When a key's row is gone by the second query, `standard` fetches the page instead.
+    fn deferred<M, K>(
+        query: Builder<M>,
+        limited: bool,
+        keys: Paginate<K>,
+        standard: Paginate<P>,
+    ) -> Self
+    where
+        M: Model,
+        K: KeyPage<M::Key, Of<M> = P> + Send + 'static,
+        Paginate<K>: Options,
+        Paginate<P>: Options,
+    {
+        Self::new(move |page, name| {
+            Box::pin(async move {
+                let keys = keys.options(page, name.clone()).await?;
+                match models_for(query, limited, &keys.keys()).await? {
+                    Some(models) => Ok(keys.place(models)),
+                    None => standard.options(page, name).await,
+                }
+            })
+        })
+    }
+}
+
+impl<P: Send + 'static> IntoFuture for FastPage<P> {
+    type Output = laravel::Result<P>;
+    type IntoFuture = BoxFuture<laravel::Result<P>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        (self.fetch)(self.page, self.name)
+    }
+}
+
+/// Fetch the models with `keys`, with the query's columns and relations, in the order of `keys`.
+/// A key that appears twice, as a join can make it, gets a clone of its model. Returns `None` when
+/// a key matches no row, such as a row deleted after the key query.
+async fn models_for<M: Model>(
+    query: Builder<M>,
+    limited: bool,
+    keys: &[M::Key],
+) -> laravel::Result<Option<Vec<M>>> {
+    if keys.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut seen = HashSet::new();
+    let unique: Vec<M::Key> = keys
+        .iter()
+        .filter(|key| seen.insert(*key))
+        .cloned()
+        .collect();
+    // The page's own limit and offset replaced the query's in the key query; this query must not
+    // keep them either. `i64::MAX` is the largest limit that every database takes.
+    let query = if limited {
+        query.offset(0).limit(i64::MAX.unsigned_abs())
+    } else {
+        query
+    };
+    let mut by_key: HashMap<M::Key, M> = query
+        .find_many(unique)
+        .await?
+        .into_iter()
+        .map(|model| (M::META.key.get(&model).clone(), model))
+        .collect();
+
+    let mut left: HashMap<&M::Key, usize> = HashMap::new();
+    for key in keys {
+        *left.entry(key).or_default() += 1;
+    }
+    let mut models = Vec::with_capacity(keys.len());
+    for key in keys {
+        let count = left.entry(key).or_default();
+        *count -= 1;
+        let model = if *count == 0 {
+            by_key.remove(key)
+        } else {
+            by_key.get(key).cloned()
+        };
+        let Some(model) = model else {
+            return Ok(None);
+        };
+        models.push(model);
+    }
+
+    Ok(Some(models))
+}
+
+/// A row of the key query: the model's key, alone.
+#[derive(Debug)]
+struct Key<K>(K);
+
+impl<K: laravel::db::Decode> FromRow for Key<K> {
+    fn from_row(row: &AnyRow) -> laravel::Result<Self> {
+        row.try_get(0usize).map(Key)
+    }
+}
+
+/// A page of keys, which becomes the same kind of page of models.
+trait KeyPage<K> {
+    /// The page of models.
+    type Of<M>;
+
+    /// The keys on the page, in order.
+    fn keys(&self) -> Vec<K>;
+
+    /// The page with `models`, one per key and in the keys' order, in place of the keys.
+    fn place<M>(self, models: Vec<M>) -> Self::Of<M>;
+}
+
+/// The next of `models`, which [`models_for`] returns one per key.
+fn next<M>(models: &mut std::vec::IntoIter<M>) -> M {
+    models
+        .next()
+        .unwrap_or_else(|| unreachable!("`models_for` returns one model per key"))
+}
+
+impl<K: Clone> KeyPage<K> for Paginator<Key<K>> {
+    type Of<M> = Paginator<M>;
+
+    fn keys(&self) -> Vec<K> {
+        self.items().iter().map(|key| key.0.clone()).collect()
+    }
+
+    fn place<M>(self, models: Vec<M>) -> Paginator<M> {
+        let mut models = models.into_iter();
+        self.map(|_| next(&mut models))
+    }
+}
+
+impl<K: Clone> KeyPage<K> for SimplePaginator<Key<K>> {
+    type Of<M> = SimplePaginator<M>;
+
+    fn keys(&self) -> Vec<K> {
+        self.items().iter().map(|key| key.0.clone()).collect()
+    }
+
+    fn place<M>(self, models: Vec<M>) -> SimplePaginator<M> {
+        let mut models = models.into_iter();
+        self.map(|_| next(&mut models))
+    }
+}
+
+/// The page number and page name of a pending page, which both paginators take.
+trait Options: Sized {
+    fn options(self, page: Option<u64>, name: Option<String>) -> Self;
+}
+
+impl<T> Options for Paginate<Paginator<T>> {
+    fn options(self, page: Option<u64>, name: Option<String>) -> Self {
+        let pending = self.page(page);
+        match name {
+            Some(name) => pending.page_name(name),
+            None => pending,
+        }
+    }
+}
+
+impl<T> Options for Paginate<SimplePaginator<T>> {
+    fn options(self, page: Option<u64>, name: Option<String>) -> Self {
+        let pending = self.page(page);
+        match name {
+            Some(name) => pending.page_name(name),
+            None => pending,
+        }
+    }
+}
