@@ -164,3 +164,29 @@ pub fn deferred(queries: &[String]) -> bool {
             .any(|sql| sql.starts_with("select `posts`.*") && sql.contains("`posts`.`id` in ("))
     })
 }
+
+/// `query` takes the standard paginator, with the same pages.
+pub async fn assert_falls_back(
+    query: impl Fn() -> laravel::db::Builder<Post>,
+) -> laravel::Result<()> {
+    let queries = record_queries();
+    for page in 1..=3 {
+        take(&queries);
+        let fast = query().fast_paginate(5).page(page).await?;
+        let simple_fast = query().simple_fast_paginate(5).page(page).await?;
+        let recorded = take(&queries);
+        assert!(!deferred(&recorded), "page {page} deferred: {recorded:#?}");
+
+        assert_same(&fast, &query().paginate(5).page(page).await?);
+        assert_same(&simple_fast, &query().simple_paginate(5).page(page).await?);
+    }
+    Ok(())
+}
+
+/// How many model queries, restricted to a chunk of keys, `recorded` holds.
+pub fn model_queries(recorded: &[String]) -> usize {
+    recorded
+        .iter()
+        .filter(|sql| sql.starts_with("select `posts`.*") && sql.contains(" in ("))
+        .count()
+}

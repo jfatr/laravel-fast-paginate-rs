@@ -12,11 +12,15 @@ enum Token {
     Word(String),
     /// A quoted identifier (`"name"` or `` `name` ``), unquoted and unescaped.
     Quoted(String),
+    /// A string literal (`'text'`), unquoted and unescaped.
+    Text(String),
+    /// A numeric literal.
+    Number,
     /// A dot between qualified names.
     Dot,
     /// A comma.
     Comma,
-    /// Anything else: values, placeholders, operators.
+    /// Anything else: placeholders, operators.
     Other,
 }
 
@@ -35,8 +39,15 @@ pub(crate) struct Shape {
     pub(crate) having: bool,
     /// A top-level `union`, `intersect`, or `except`.
     pub(crate) compound: bool,
-    /// The `order by` names a select alias, such as a `with_count` column.
-    pub(crate) orders_by_alias: bool,
+    /// An `order by` term that depends on the select list, which the key-only select replaces: a
+    /// select alias, or a term without any name, which SQL may read as a column position.
+    pub(crate) orders_by_select: bool,
+    /// A row lock (`for update`, `for share`, `lock in share mode`), which the model query would
+    /// take on rows that the page doesn't hold.
+    pub(crate) locks: bool,
+    /// SQL that the tokenizer can't read exactly: a comment, a dollar-quoted string, a backslash
+    /// inside quotes, an unclosed quote, or unbalanced parentheses.
+    pub(crate) unreadable: bool,
     /// A top-level `limit` or `offset`, which pagination replaces with its own.
     pub(crate) limited: bool,
 }
@@ -44,7 +55,12 @@ pub(crate) struct Shape {
 impl Shape {
     /// Read the shape of the `select` statement `sql`.
     pub(crate) fn of(sql: &str) -> Self {
-        let tokens = tokenize(sql);
+        let Some(tokens) = tokenize(sql) else {
+            return Self {
+                unreadable: true,
+                ..Self::default()
+            };
+        };
         let top: Vec<(usize, &Token)> = tokens
             .iter()
             .enumerate()
@@ -76,17 +92,23 @@ impl Shape {
                 "having" => shape.having = true,
                 "union" | "intersect" | "except" => shape.compound = true,
                 "order" if word_at(position + 1) == Some("by") => order_by_start = Some(index + 2),
-                "limit" | "offset" | "for" | "fetch" => {
+                "limit" | "offset" | "for" | "fetch" | "lock" => {
                     shape.limited |= matches!(word.as_str(), "limit" | "offset");
+                    shape.locks |= match word.as_str() {
+                        "for" => matches!(word_at(position + 1), Some("update" | "share")),
+                        "lock" => word_at(position + 1) == Some("in"),
+                        _ => false,
+                    };
                     if let Some(start) = order_by_start.take() {
-                        shape.orders_by_alias |= names_alias(&tokens[start..*index], &aliases);
+                        shape.orders_by_select |=
+                            orders_by_select(&tokens[start..*index], &aliases);
                     }
                 }
                 _ => {}
             }
         }
         if let Some(start) = order_by_start {
-            shape.orders_by_alias |= names_alias(&tokens[start..], &aliases);
+            shape.orders_by_select |= orders_by_select(&tokens[start..], &aliases);
         }
 
         shape
@@ -95,7 +117,13 @@ impl Shape {
     /// Whether a query of this shape returns each row of the model once per key, in an order
     /// that the key-only query can reproduce.
     pub(crate) const fn defers(&self) -> bool {
-        !(self.distinct || self.group_by || self.having || self.compound || self.orders_by_alias)
+        !(self.distinct
+            || self.group_by
+            || self.having
+            || self.compound
+            || self.orders_by_select
+            || self.locks
+            || self.unreadable)
     }
 }
 
@@ -108,8 +136,47 @@ fn name(token: &Token) -> Option<&str> {
     }
 }
 
-/// Whether `ordering` names one of `aliases` without a table qualifier, at any depth. Reading too
-/// much here only costs the deferred join, never a wrong page.
+/// Whether a term of the top-level `ordering` depends on the select list: it names one of
+/// `aliases` without a table qualifier, or it names nothing at all (`3`, `+2`, `(2)`, `?`), which
+/// SQL may read as a column position. Reading too much here only costs the deferred join, never
+/// a wrong page.
+fn orders_by_select(ordering: &[(usize, Token)], aliases: &[&str]) -> bool {
+    ordering
+        .split(|(depth, token)| *depth == 0 && *token == Token::Comma)
+        .any(|term| names_alias(term, aliases) || !names_anything(term))
+}
+
+/// Whether `term` names a column or a function: a quoted identifier, or a word other than the
+/// ordering's own keywords and the collation after `collate`.
+fn names_anything(term: &[(usize, Token)]) -> bool {
+    let mut index = 0;
+    while let Some((_, token)) = term.get(index) {
+        index += 1;
+        match token {
+            // The collation's name, in any form and however qualified, names no column.
+            Token::Word(word) if word == "collate" => {
+                while matches!(
+                    term.get(index),
+                    Some((_, Token::Word(_) | Token::Quoted(_) | Token::Text(_)))
+                ) {
+                    index += 1;
+                    if !matches!(term.get(index), Some((_, Token::Dot))) {
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            Token::Word(word)
+                if matches!(word.as_str(), "asc" | "desc" | "nulls" | "first" | "last") => {}
+            Token::Word(_) | Token::Quoted(_) => return true,
+            _ => {}
+        }
+    }
+
+    false
+}
+
+/// Whether `ordering` names one of `aliases` without a table qualifier, at any depth.
 fn names_alias(ordering: &[(usize, Token)], aliases: &[&str]) -> bool {
     ordering.iter().enumerate().any(|(index, (_, token))| {
         let qualified = matches!(ordering.get(index + 1), Some((_, Token::Dot)))
@@ -125,29 +192,55 @@ fn names_alias(ordering: &[(usize, Token)], aliases: &[&str]) -> bool {
     })
 }
 
-/// Split `sql` into tokens, each with its parenthesis depth. String literals become
-/// [`Token::Other`], so their text can't look like a clause.
-fn tokenize(sql: &str) -> Vec<(usize, Token)> {
-    let mut tokens = Vec::new();
+/// Split `sql` into tokens, each with its parenthesis depth, or `None` when the SQL has a part
+/// that this reader can't follow exactly: a comment (`--`, `/*`, `#` other than the `#>` and `#-`
+/// operators), a dollar-quoted string (`$$`, `$tag$`, not the `$1` placeholder), a backslash inside
+/// quotes (an escape on MySQL, a plain character elsewhere), an unclosed quote, or unbalanced
+/// parentheses. These are the lexical states that `db::raw!` accepts in raw SQL.
+fn tokenize(sql: &str) -> Option<Vec<(usize, Token)>> {
+    let mut tokens: Vec<(usize, Token)> = Vec::new();
     let mut depth = 0usize;
     let mut chars = sql.char_indices().peekable();
     while let Some((start, character)) = chars.next() {
+        let rest = &sql[start + character.len_utf8()..];
         let token = match character {
             '(' => {
                 depth += 1;
                 continue;
             }
             ')' => {
-                depth = depth.saturating_sub(1);
+                depth = depth.checked_sub(1)?;
                 continue;
+            }
+            '-' if rest.starts_with('-') => return None,
+            '/' if rest.starts_with('*') => return None,
+            '#' if !rest.starts_with(['>', '-']) => return None,
+            '$' if rest
+                .find('$')
+                .is_some_and(|end| is_dollar_quote_tag(&rest[..end])) =>
+            {
+                return None;
             }
             '.' => Token::Dot,
             ',' => Token::Comma,
-            '\'' => {
-                quoted(&mut chars, '\'');
-                Token::Other
+            '\'' | '"' | '`' => {
+                let text = quoted(&mut chars, character)?;
+                if text.contains('\\') && !is_sqlite_like_escape(&tokens, character, &text) {
+                    return None;
+                }
+                match character {
+                    '\'' => Token::Text(text),
+                    _ => Token::Quoted(text),
+                }
             }
-            '"' | '`' => Token::Quoted(quoted(&mut chars, character)),
+            c if c.is_ascii_digit() => {
+                while chars.peek().is_some_and(|&(_, next)| {
+                    next.is_ascii_alphanumeric() || matches!(next, '.' | '_')
+                }) {
+                    chars.next();
+                }
+                Token::Number
+            }
             c if c.is_ascii_alphabetic() || c == '_' => {
                 let mut end = start + c.len_utf8();
                 while let Some(&(index, next)) = chars.peek() {
@@ -165,24 +258,44 @@ fn tokenize(sql: &str) -> Vec<(usize, Token)> {
         tokens.push((depth, token));
     }
 
-    tokens
+    (depth == 0).then_some(tokens)
 }
 
-/// Read up to the closing `quote`, where a doubled quote stands for one, and return the text.
-fn quoted(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>, quote: char) -> String {
+/// Whether `tag`, between two `$`, opens a dollar-quoted string, as `db::raw!` reads it: empty, or
+/// an identifier that doesn't start with a digit.
+fn is_dollar_quote_tag(tag: &str) -> bool {
+    tag.is_empty()
+        || (tag.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+/// Whether the quoted `text` is the `escape '\'` that laravel-rust's SQLite compiler writes after
+/// a `like` for `contains`, `starts_with`, and `ends_with`, where the backslash is one character.
+fn is_sqlite_like_escape(tokens: &[(usize, Token)], quote: char, text: &str) -> bool {
+    quote == '\''
+        && text == "\\"
+        && matches!(tokens.last(), Some((_, Token::Word(word))) if word == "escape")
+}
+
+/// Read up to the closing `quote`, where a doubled quote stands for one, and return the text, or
+/// `None` when the quote never closes.
+fn quoted(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    quote: char,
+) -> Option<String> {
     let mut text = String::new();
     while let Some((_, character)) = chars.next() {
         if character == quote {
             if chars.peek().is_some_and(|&(_, next)| next == quote) {
                 chars.next();
             } else {
-                break;
+                return Some(text);
             }
         }
         text.push(character);
     }
 
-    text
+    None
 }
 
 #[cfg(test)]
@@ -224,19 +337,96 @@ mod tests {
     #[test]
     fn ordering_by_a_select_alias_falls_back() {
         let sql = r#"select (select count(*) from "comments" where "comments"."post_id" = "posts"."id") as "comments_count" from "posts" order by "comments_count" desc limit 3"#;
-        assert!(Shape::of(sql).orders_by_alias);
+        assert!(Shape::of(sql).orders_by_select);
 
         let qualified =
             r#"select "posts"."title" as "title" from "posts" order by "posts"."title" asc"#;
         assert!(Shape::of(qualified).defers());
 
         let mysql = "select `x` as `score` from `posts` order by `score` desc";
-        assert!(Shape::of(mysql).orders_by_alias);
+        assert!(Shape::of(mysql).orders_by_select);
     }
 
     #[test]
     fn doubled_quotes_stay_inside_identifiers() {
         let shape = Shape::of(r#"select "a"" group by" as "x" from "t" order by "y" asc"#);
         assert!(shape.defers(), "{shape:?}");
+    }
+
+    #[test]
+    fn ordering_by_a_position_falls_back() {
+        for ordering in [
+            "3 desc",
+            "+2",
+            "(2) asc",
+            "?",
+            "3 collate nocase",
+            r#"0_3 collate "nocase""#,
+            "1_000",
+            "`posts`.`id`, 2",
+        ] {
+            let shape = Shape::of(&format!(
+                "select * from `posts` order by {ordering} limit 5"
+            ));
+            assert!(
+                shape.orders_by_select && !shape.defers(),
+                "{ordering}: {shape:?}"
+            );
+        }
+        for ordering in [
+            "`posts`.`id` desc nulls last",
+            "lower(`title`) collate nocase",
+            "random()",
+        ] {
+            let shape = Shape::of(&format!(
+                "select * from `posts` order by {ordering} limit 5"
+            ));
+            assert!(shape.defers(), "{ordering}: {shape:?}");
+        }
+    }
+
+    #[test]
+    fn row_locks_fall_back() {
+        for lock in [
+            "for update",
+            "for update nowait",
+            "for share skip locked",
+            "lock in share mode",
+        ] {
+            let shape = Shape::of(&format!(
+                r#"select * from "posts" order by "id" asc limit 5 {lock}"#
+            ));
+            assert!(shape.locks && !shape.defers(), "{lock}: {shape:?}");
+        }
+    }
+
+    #[test]
+    fn sql_that_the_reader_cannot_follow_falls_back() {
+        for sql in [
+            "select * from `posts` where 1 = 1 /* ( */ group by `posts`.`title`",
+            "select * from `posts` where 1 = 1 -- (\n group by `title`",
+            "select * from `posts` where 1 = 1 # (\n group by `title`",
+            r#"select * from "posts" where "note" <> $$it's$$ group by "title" having "x" <> $$isn't$$"#,
+            r#"select * from "posts" where "note" <> $tag$(x$tag$"#,
+            r"select * from `posts` where `t` = 'it\'s (' group by `title`",
+            "select * from `posts` where `t` = 'open",
+            "select * from `posts` where (1 = 1",
+            "select * from `posts` where 1 = 1)",
+        ] {
+            let shape = Shape::of(sql);
+            assert!(shape.unreadable && !shape.defers(), "{sql}: {shape:?}");
+        }
+    }
+
+    #[test]
+    fn placeholders_operators_and_the_like_escape_stay_readable() {
+        for sql in [
+            r#"select * from "posts" where "posts"."user_id" = $1 order by "posts"."id" asc limit $2 offset $3"#,
+            r#"select * from "posts" where "meta" #> $1 = $2 and "meta" #- $3 is not null"#,
+            r"select * from `posts` where `posts`.`title` like ? escape '\' order by `posts`.`id` asc",
+        ] {
+            let shape = Shape::of(sql);
+            assert!(shape.defers(), "{sql}: {shape:?}");
+        }
     }
 }

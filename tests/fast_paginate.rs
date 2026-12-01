@@ -40,22 +40,6 @@ async fn assert_every_page_defers(query: impl Fn() -> db::Builder<Post>) -> lara
     Ok(())
 }
 
-/// `query` takes the standard paginator, with the same pages.
-async fn assert_falls_back(query: impl Fn() -> db::Builder<Post>) -> laravel::Result<()> {
-    let queries = record_queries();
-    for page in 1..=3 {
-        take(&queries);
-        let fast = query().fast_paginate(5).page(page).await?;
-        let simple_fast = query().simple_fast_paginate(5).page(page).await?;
-        let recorded = take(&queries);
-        assert!(!deferred(&recorded), "page {page} deferred: {recorded:#?}");
-
-        assert_same(&fast, &query().paginate(5).page(page).await?);
-        assert_same(&simple_fast, &query().simple_paginate(5).page(page).await?);
-    }
-    Ok(())
-}
-
 #[laravel::test(app = sqlite)]
 async fn pages_by_key_match_paginate() -> laravel::Result<()> {
     assert_every_page_defers(|| Post::query().order_by(Post::id)).await
@@ -63,6 +47,8 @@ async fn pages_by_key_match_paginate() -> laravel::Result<()> {
 
 #[laravel::test(app = sqlite)]
 async fn an_unordered_query_matches_paginate() -> laravel::Result<()> {
+    // Without an ordering, the rows come in the order the database picks. SQLite picks the same one
+    // for both queries here; another database or plan may not, as documented.
     assert_every_page_defers(Post::query).await
 }
 
@@ -285,4 +271,46 @@ async fn the_requests_page_and_query_string_reach_both_paginators() {
             "simple page {page}"
         );
     }
+}
+
+#[laravel::test(app = sqlite)]
+async fn a_key_whose_row_is_gone_fetches_the_page_again() -> laravel::Result<()> {
+    // `random()` runs again in the model query, so it drops some of the page's rows, as a row
+    // deleted between the two queries would. A row can't be deleted in between: `db::listen` is
+    // synchronous and the test database is one in-memory connection. All 40 rows survive with a
+    // chance of 2^-40, and fewer than 40 of the 1040 rows match with a far smaller one.
+    db::query!(
+        "insert into posts (user_id, title, views)
+         with recursive n(i) as (select 1 union all select i + 1 from n where i < 1000)
+         select 1, 'Bulk', i from n"
+    )
+    .statement()
+    .await?;
+    let query = || {
+        Post::query()
+            .filter(db::raw!("abs(random()) % 2 = 0"))
+            .order_by(Post::id)
+    };
+    let queries = record_queries();
+
+    let page = query().fast_paginate(40).await?;
+    let recorded = take(&queries);
+    assert_eq!(page.items().len(), 40);
+    assert!(deferred(&recorded), "didn't defer: {recorded:#?}");
+    let last = recorded.last().unwrap();
+    assert!(
+        last.starts_with("select `posts`.*") && last.contains("limit") && !last.contains(" in ("),
+        "the standard paginator didn't fetch the page again: {recorded:#?}"
+    );
+
+    let page = query().simple_fast_paginate(40).await?;
+    let recorded = take(&queries);
+    assert_eq!(page.items().len(), 40);
+    assert!(deferred(&recorded), "didn't defer: {recorded:#?}");
+    let last = recorded.last().unwrap();
+    assert!(
+        last.starts_with("select `posts`.*") && last.contains("limit") && !last.contains(" in ("),
+        "the standard paginator didn't fetch the page again: {recorded:#?}"
+    );
+    Ok(())
 }

@@ -15,8 +15,8 @@ laravel = { package = "laravel-rust", version = "0.1", features = ["database-sql
 laravel-fast-paginate = { git = "…" }
 ```
 
-Requires Rust 1.99 and laravel-rust 0.1.1 or later. The dependency on laravel-rust is a caret
-requirement, so it combines with any 0.1.x application from 0.1.1 on. The crate's
+Requires Rust 1.99 and laravel-rust 0.1. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.1.x application. The crate's
 `database-sqlite` (default), `database-postgres` and `database-mysql` features only matter when it
 is built on its own; an application already picks its driver on its own `laravel` dependency.
 
@@ -86,18 +86,35 @@ followed by the queries of the eager loads (`with`, `with_count`, ...), as `pagi
   the page's keys (`Builder::find_many`). Each model then takes its key's place, so the order is the
   key query's, which is the original ordering. A key that repeats on the page, as a join can make it,
   repeats its model, as `paginate` does.
+- Rows that tie in the ordering, or a query without one, come in whatever order the database
+  picks, and the key-only query can pick another one than `paginate`'s full-row query (from an
+  index, say): the page can then hold other rows than `paginate`'s. The PHP package behaves the same.
+  End the ordering with the key (`.order_by(Post::id)`) for pages that are the same every time.
+- The model query binds at most 1000 keys, the chunk size of laravel-rust's eager loads, and fewer
+  when the query's own bound values leave less room under the smallest limit of bound parameters
+  per statement (32766, SQLite's); a larger page runs it once per chunk, so it never passes that
+  limit.
 - When a key's row is gone by the model query (deleted in between), the page is fetched again with
   the standard paginator, so a page never has fewer models than its total and URLs promise.
 
 ### When it falls back to the standard paginator
 
-Like the PHP package, a query that the deferred join can't reproduce row for row runs the query's
-own `paginate` / `simple_paginate`, with the same result:
+A query that the deferred join can't reproduce row for row runs the query's own `paginate` /
+`simple_paginate`, with the same result. The first two cases are the PHP package's; the ordering by
+a select alias is in part (the PHP package falls back only when the alias has bindings); the others
+are this crate's own (see the table below):
 
 - a top-level `group by` or `having` (each row isn't one model);
 - a `union` (`db::union`, `db::union_all`), `intersect` or `except`;
 - `distinct` (some databases refuse `select distinct id ... order by` another column);
-- an ordering by a select alias, which the key-only select would drop.
+- an ordering that depends on the select list, which the key-only select replaces: a select alias,
+  or a term that names no column, such as `order by 3` (a column position);
+- a row lock (`lock_for_update`, `shared_lock`): the model query would lock rows that the page
+  doesn't hold;
+- raw SQL that the crate can't read exactly: a comment, a dollar-quoted string, a backslash inside
+  quotes, or unbalanced parentheses;
+- so many bound values of its own (a long `is_in`, say) that the page's keys wouldn't fit in the
+  model query under the smallest limit of bound parameters per statement.
 
 laravel-rust keeps a query's clauses private, so the crate reads them from the SQL that the public
 `Builder::to_sql` compiles, skipping string literals, quoted identifiers and subqueries. A clause
@@ -114,13 +131,19 @@ compile also takes the standard paginator, which reports the same error.
 | Custom page name and explicit page | `$pageName`, `$page` | `.page_name(..)`, `.page(..)` |
 | `$columns` argument | ✓ | — (model queries always select the model's columns in laravel-rust) |
 | Ordering, filters, joins, scopes | ✓ | ✓ |
+| Rows that tie in the ordering, or no ordering | may differ from `paginate` | may differ from `paginate` (end the ordering with the key) |
 | Eager loads and aggregates (`with`, `withCount`) | ✓ | ✓ (`with`, `with_count`, `with_sum`, ...) |
 | Fallback on `groupBy`, `having`, `union` | ✓ | ✓ |
 | Fallback on `distinct` | — | ✓ |
+| Fallback on an ordering by column position (`orderByRaw('3')`) | — | ✓ |
+| Fallback on a row lock (`lockForUpdate`, `sharedLock`) | — | ✓ |
+| Fallback on raw SQL it can't read (comments, dollar quotes, backslash escapes) | — (reads the builder's clauses) | ✓ (reads the compiled SQL) |
+| Pages larger than the database's bound-parameter limit | ✓ (`whereIntegerInRaw` inlines integer keys) | ✓ (the model query binds at most 1000 keys at a time, fewer when the query's own values leave less room; falls back to `paginate` when they leave none) |
 | Ordering by a select alias | keeps the aliased column in the key query; fails over to `paginate` if it has bindings | always falls back to `paginate` (model queries have no `addSelect` in laravel-rust) |
 | `perPage = -1` fallback | ✓ | — (`per_page` is a `u64`; 0 means 1, as in `paginate`) |
 | Integer keys inlined with `whereIntegerInRaw` | ✓ | — (keys are bound values) |
 | Query's own `limit`/`offset` | replaced by the page's | replaced by the page's, in both queries |
+| Row after the page in the simple variant (to tell whether another page follows) | reads its key only | reads its key only through the deferred join (`simple_paginate`, and a query that falls back to it, reads the whole row and fails when it can't be read into the model) |
 | Row deleted between the two queries | page has fewer items | fetches the page again with `paginate` |
 | Relation macros (`$user->posts()->fastPaginate()`) | ✓ | ✓ on any `Builder<M>`: `user.posts()`, `tag.posts().query()` |
 | Scout / cursor pagination | — | — |

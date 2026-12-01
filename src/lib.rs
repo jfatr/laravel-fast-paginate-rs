@@ -12,7 +12,8 @@
 //!
 //! [`FastPaginate::fast_paginate`] and [`FastPaginate::simple_fast_paginate`] return the same
 //! [`Paginator`] and [`SimplePaginator`] that the query's own `paginate` and `simple_paginate`
-//! return, with the same total, page URLs, selected columns, ordering, and loaded relations:
+//! return, with the same total, page URLs, selected columns, ordering, and loaded relations (rows
+//! that tie in the ordering aside, see below):
 //!
 //! ```no_run
 //! # use laravel::model::{HasMany, model};
@@ -31,9 +32,18 @@
 //! ```
 //!
 //! A query that the deferred join can't reproduce row for row takes the standard paginator
-//! instead, as the PHP package does: one with a top-level `group by`, `having`, `union`, or
-//! `distinct`, or one that orders by a select alias. So does a page whose row was deleted between
-//! the key query and the model query, so a page never comes back with fewer models than keys.
+//! instead: like the PHP package, one with a top-level `group by`, `having`, or `union`; in part
+//! like it (the PHP package falls back only when the alias has bindings), one that orders by a
+//! select alias; and, unlike it, one with `distinct`, a row lock, an ordering by a column
+//! position, raw SQL that the crate can't read exactly (a comment, for one), or so many bound
+//! values of its own that the page's keys wouldn't fit in the model query. So does a page whose row was deleted
+//! between the key query and the model query, so a page never comes back with fewer models than
+//! keys.
+//!
+//! Rows that tie in the ordering, or a query without one, come in whatever order the database
+//! picks, and the key-only query can pick another one than the full-row query of `paginate`: as in
+//! the PHP package, such a page can hold other rows than `paginate`'s. End the ordering with the
+//! model's key for pages that are the same every time.
 
 mod shape;
 
@@ -61,7 +71,10 @@ pub trait FastPaginate<M: Model> {
     /// deferred join: first the page's keys, then the models with those keys.
     ///
     /// The result is the [`Paginator`] that [`Builder::paginate`] returns for the same query: the
-    /// same total, page URLs, models in the same order, selected columns, and loaded relations. Like
+    /// same total, page URLs, models in the same order, selected columns, and loaded relations. Rows
+    /// that tie in the ordering, or a query without one, may come in another order than in
+    /// `paginate`, so the page may hold other rows; end the ordering with the model's key for pages
+    /// that are the same every time. Like
     /// `paginate`, it reads the page from the request's `page` query parameter, and
     /// [`FastPage::page`] and [`FastPage::page_name`] change that.
     ///
@@ -76,7 +89,11 @@ pub trait FastPaginate<M: Model> {
     ///
     /// # Errors
     ///
-    /// Awaiting the page returns the same errors as [`Builder::simple_paginate`].
+    /// Awaiting the page returns the same errors as [`Builder::simple_paginate`], but one:
+    /// `simple_paginate` reads the whole row after the page to tell whether another page follows,
+    /// and fails when that row can't be read into the model; through the deferred join,
+    /// `simple_fast_paginate` reads only that row's key, as the PHP package does. A query that
+    /// falls back to `simple_paginate` (see the crate docs) reads the whole row and fails the same.
     fn simple_fast_paginate(&self, per_page: u64) -> FastPage<SimplePaginator<M>>;
 }
 
@@ -86,12 +103,12 @@ impl<M: Model> FastPaginate<M> for Builder<M> {
         let standard = self.paginate(per_page);
         match Plan::of(self) {
             Plan::Standard => FastPage::standard(standard),
-            Plan::Deferred { limited } => {
+            Plan::Deferred(models) => {
                 let keys = self
                     .clone()
                     .select_column(M::META.key)
                     .paginate::<Key<M::Key>>(per_page);
-                FastPage::deferred(self.clone(), limited, keys, standard)
+                FastPage::deferred(self.clone(), models, keys, standard)
             }
         }
     }
@@ -101,24 +118,40 @@ impl<M: Model> FastPaginate<M> for Builder<M> {
         let standard = self.simple_paginate(per_page);
         match Plan::of(self) {
             Plan::Standard => FastPage::standard(standard),
-            Plan::Deferred { limited } => {
+            Plan::Deferred(models) => {
                 let keys = self
                     .clone()
                     .select_column(M::META.key)
                     .simple_paginate::<Key<M::Key>>(per_page);
-                FastPage::deferred(self.clone(), limited, keys, standard)
+                FastPage::deferred(self.clone(), models, keys, standard)
             }
         }
     }
 }
 
+/// The most keys that one model query binds: the chunk size that laravel-rust's eager loads use,
+/// which it doesn't export.
+const KEYS_PER_QUERY: usize = 1000;
+
+/// The fewest values that a supported database binds in one statement: SQLite's default (since
+/// 3.32); PostgreSQL and MySQL take 65535.
+const BIND_LIMIT: usize = 32_766;
+
 /// How a query is paginated.
 enum Plan {
     /// The query's own `paginate`.
     Standard,
-    /// Keys first, then models. `limited` tells that the query has its own `limit` or `offset`,
-    /// which the second query must not keep.
-    Deferred { limited: bool },
+    /// Keys first, then models.
+    Deferred(Models),
+}
+
+/// How the model query of a deferred page runs.
+#[derive(Clone, Copy)]
+struct Models {
+    /// The query has its own `limit` or `offset`, which the model query must not keep.
+    limited: bool,
+    /// The most keys that one model query binds.
+    keys_per_query: usize,
 }
 
 impl Plan {
@@ -128,13 +161,19 @@ impl Plan {
             return Self::Standard;
         };
         let shape = Shape::of(sql.text());
-        if shape.defers() {
-            Self::Deferred {
-                limited: shape.limited,
-            }
-        } else {
-            Self::Standard
+        if !shape.defers() {
+            return Self::Standard;
         }
+        // The model query binds the page's keys besides the query's own values; the compiler
+        // writes its offset and limit into the SQL.
+        let room = BIND_LIMIT.saturating_sub(sql.bindings().len());
+        if room == 0 {
+            return Self::Standard;
+        }
+        Self::Deferred(Models {
+            limited: shape.limited,
+            keys_per_query: room.min(KEYS_PER_QUERY),
+        })
     }
 }
 
@@ -196,7 +235,7 @@ impl<P: Send + 'static> FastPage<P> {
     /// place. When a key's row is gone by the second query, `standard` fetches the page instead.
     fn deferred<M, K>(
         query: Builder<M>,
-        limited: bool,
+        models: Models,
         keys: Paginate<K>,
         standard: Paginate<P>,
     ) -> Self
@@ -209,7 +248,7 @@ impl<P: Send + 'static> FastPage<P> {
         Self::new(move |page, name| {
             Box::pin(async move {
                 let keys = keys.options(page, name.clone()).await?;
-                match models_for(query, limited, &keys.keys()).await? {
+                match models_for(query, models, &keys.keys()).await? {
                     Some(models) => Ok(keys.place(models)),
                     None => standard.options(page, name).await,
                 }
@@ -232,7 +271,10 @@ impl<P: Send + 'static> IntoFuture for FastPage<P> {
 /// a key matches no row, such as a row deleted after the key query.
 async fn models_for<M: Model>(
     query: Builder<M>,
-    limited: bool,
+    Models {
+        limited,
+        keys_per_query,
+    }: Models,
     keys: &[M::Key],
 ) -> laravel::Result<Option<Vec<M>>> {
     if keys.is_empty() {
@@ -251,12 +293,17 @@ async fn models_for<M: Model>(
     } else {
         query
     };
-    let mut by_key: HashMap<M::Key, M> = query
-        .find_many(unique)
-        .await?
-        .into_iter()
-        .map(|model| (M::META.key.get(&model).clone(), model))
-        .collect();
+    // Each chunk binds at most `keys_per_query` keys besides the query's own values, under every
+    // driver's limit of bound parameters per statement, as `paginate` binds none per row.
+    let mut by_key: HashMap<M::Key, M> = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(keys_per_query) {
+        let models = query.clone().find_many(chunk.to_vec()).await?;
+        by_key.extend(
+            models
+                .into_iter()
+                .map(|model| (M::META.key.get(&model).clone(), model)),
+        );
+    }
 
     let mut left: HashMap<&M::Key, usize> = HashMap::new();
     for key in keys {

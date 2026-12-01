@@ -31,7 +31,9 @@ the framework itself. Review every change against these rules.
 ## Behaviour
 
 10. A fast page must equal the standard page of the same query: same items in the same order, same
-    total, same `has_more_pages`, same URLs. Every case that can't guarantee it falls back.
+    total, same `has_more_pages`, same URLs. Every case that can't guarantee it falls back. The only
+    exceptions are the ones the PHP package shares and the README's comparison table lists: rows
+    that tie in the ordering (or no ordering), and the row after a simple page, read by key only.
 11. Behaviour follows the PHP package unless the README's comparison table says otherwise.
 
 ## Tests and docs
