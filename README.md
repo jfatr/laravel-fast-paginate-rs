@@ -11,12 +11,12 @@ The result is the same `Paginator` / `SimplePaginator` that the query's own `pag
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.1", features = ["database-sqlite"] }
-laravel-fast-paginate = "0.1"
+laravel = { package = "laravel-rust", version = "0.2", features = ["database-sqlite"] }
+laravel-fast-paginate = "0.2"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.1. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.1.x application. The crate's
+Requires Rust 1.99 and laravel-rust 0.2. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.2.x application. The crate's
 `database-sqlite` (default), `database-postgres` and `database-mysql` features only matter when it
 is built on its own; an application already picks its driver on its own `laravel` dependency.
 
