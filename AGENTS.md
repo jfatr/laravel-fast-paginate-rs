@@ -44,6 +44,6 @@ the framework itself. Review every change against these rules.
 13. A change to the public API or to the fallback rules updates the README example and the comparison
     table with the PHP package.
 14. `Cargo.lock` stays committed, including for this library, so CI and advisory checks are reproducible.
-15. Nothing is pushed or published (`publish = false`) without the maintainer's say-so.
+15. Nothing is pushed, and no version is published to crates.io, without the maintainer's say-so.
 16. `scripts/check` must pass: formatting, clippy with `-D warnings`, tests, doctests and docs with
     `-D warnings`.

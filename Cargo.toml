@@ -5,10 +5,10 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT"
 description = "Deferred-join pagination for laravel-rust model queries, ported from aaronfrancis/fast-paginate"
+repository = "https://github.com/jfatr/laravel-fast-paginate-rs"
 readme = "README.md"
 keywords = ["laravel", "pagination", "paginate", "sql", "eloquent"]
 categories = ["database", "web-programming"]
-publish = false
 
 [lib]
 name = "laravel_fast_paginate"

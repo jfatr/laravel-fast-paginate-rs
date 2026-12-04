@@ -12,7 +12,7 @@ The result is the same `Paginator` / `SimplePaginator` that the query's own `pag
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.1", features = ["database-sqlite"] }
-laravel-fast-paginate = { git = "…" }
+laravel-fast-paginate = "0.1"
 ```
 
 Requires Rust 1.99 and laravel-rust 0.1. The dependency on laravel-rust is a caret requirement,
