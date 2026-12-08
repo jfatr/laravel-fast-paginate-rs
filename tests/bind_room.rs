@@ -7,7 +7,7 @@ mod common;
 use common::*;
 use laravel_fast_paginate::FastPaginate;
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_filter_two_values_short_of_the_bind_limit_still_defers() -> laravel::Result<()> {
     // SQLite binds at most 32766 parameters per statement by default, and the compiled `limit` and
     // `offset` are inlined: the model query has room for two keys at a time.

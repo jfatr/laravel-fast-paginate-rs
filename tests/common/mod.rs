@@ -49,13 +49,31 @@ pub struct Tag {
 
 db::migrations!(pub fn migrations = "tests/migrations");
 
-/// An application on an in-memory SQLite database with 3 users, 40 posts, their comments and
-/// 2 tags.
+/// The application the behaviour tests run on, with 3 users, 40 posts, their comments and 2 tags:
+/// PostgreSQL when `POSTGRES_URL` is set, else MySQL when `MYSQL_URL` is set, else in-memory
+/// SQLite. A server run needs the driver's feature and `--test-threads=1`, because every test
+/// refreshes the one server database.
+pub fn app() -> Application {
+    if let Ok(url) = std::env::var("POSTGRES_URL") {
+        on("pgsql", &url)
+    } else if let Ok(url) = std::env::var("MYSQL_URL") {
+        on("mysql", &url)
+    } else {
+        sqlite()
+    }
+}
+
+/// The same application on in-memory SQLite, for the tests of SQLite's own SQL.
 pub fn sqlite() -> Application {
+    on("sqlite", "sqlite::memory:")
+}
+
+/// The application on the database at `url`.
+pub fn on(connection: &str, url: &str) -> Application {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
-        .with_env("DB_CONNECTION", "sqlite")
-        .with_env("DATABASE_URL", "sqlite::memory:")
+        .with_env("DB_CONNECTION", connection)
+        .with_env("DATABASE_URL", url)
         .with_migrations(migrations())
         .refresh_database()
         .seed(seed)
@@ -68,6 +86,11 @@ pub fn sqlite() -> Application {
             });
         })
         .create()
+}
+
+/// The driver of the default connection.
+pub fn driver() -> db::Driver {
+    db::default_connection().unwrap().driver()
 }
 
 fn listing() -> db::Builder<Post> {
@@ -95,15 +118,18 @@ async fn simple_standard() -> laravel::Result<Json<SimplePaginator<Post>>> {
 }
 
 async fn seed() -> laravel::Result<()> {
-    for name in ["Ann", "Bob", "Cid"] {
-        create!(User { name }).await?;
+    // Explicit ids: on PostgreSQL and MySQL the database outlives each test, and its
+    // auto-increment keeps counting, so generated ids would drift from the ids the tests name.
+    for (id, name) in (1_i64..).zip(["Ann", "Bob", "Cid"]) {
+        create!(User { id, name }).await?;
     }
-    for name in ["rust", "php"] {
-        create!(Tag { name }).await?;
+    for (id, name) in (1_i64..).zip(["rust", "php"]) {
+        create!(Tag { id, name }).await?;
     }
     for index in 1..=40_i64 {
         // Titles repeat and views jump around, so orderings have ties and differ from the key's.
         let post = create!(Post {
+            id: index,
             user_id: index % 3 + 1,
             title: format!("Post {}", index % 7),
             views: index * 13 % 17,
@@ -126,6 +152,19 @@ async fn seed() -> laravel::Result<()> {
             .await?;
         }
     }
+    // MySQL moves its auto-increment past an explicit id; PostgreSQL's sequences need a nudge so
+    // the rows a test inserts don't reuse the seeded ids.
+    let connection = db::default_connection()?;
+    if connection.driver() == db::Driver::Postgres {
+        connection
+            .query(
+                "select setval(pg_get_serial_sequence('users', 'id'), 3), \
+                 setval(pg_get_serial_sequence('tags', 'id'), 2), \
+                 setval(pg_get_serial_sequence('posts', 'id'), 40)",
+            )
+            .select()
+            .await?;
+    }
     Ok(())
 }
 
@@ -133,7 +172,9 @@ async fn seed() -> laravel::Result<()> {
 pub fn record_queries() -> Arc<Mutex<Vec<String>>> {
     let queries = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&queries);
-    db::listen(move |query| recorded.lock().unwrap().push(query.sql.clone()));
+    // PostgreSQL quotes identifiers with double quotes; the assertions read them as backticks, as
+    // SQLite and MySQL write them.
+    db::listen(move |query| recorded.lock().unwrap().push(query.sql.replace('"', "`")));
     queries
 }
 
@@ -150,8 +191,7 @@ pub fn assert_same(fast: &impl Serialize, standard: &impl Serialize) {
     assert_eq!(fast, standard);
 }
 
-/// Whether `queries` paged through the keys and then loaded the models by key. SQLite's grammar
-/// quotes identifiers with backticks.
+/// Whether `queries` paged through the keys and then loaded the models by key.
 pub fn deferred(queries: &[String]) -> bool {
     let keys = queries
         .iter()

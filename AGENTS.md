@@ -41,6 +41,9 @@ the framework itself. Review every change against these rules.
 12. A bug fix comes with a regression test. Integration tests run a real laravel-rust application on
     in-memory SQLite (`tests/common`) and compare `fast_paginate` against `paginate` (and the simple
     variants) by their serialized JSON, and check from the recorded SQL whether the query deferred.
+    The same tests run on PostgreSQL or MySQL when `POSTGRES_URL` or `MYSQL_URL` is set
+    (`common::app`); the tests of SQLite's own SQL (an unordered query, `collate "nocase"`, `0_3`,
+    a non-text title) use `common::sqlite` and always run on SQLite.
 13. A change to the public API or to the fallback rules updates the README example and the comparison
     table with the PHP package.
 14. `Cargo.lock` stays committed, including for this library, so CI and advisory checks are reproducible.
