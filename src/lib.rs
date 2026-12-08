@@ -52,7 +52,7 @@ use std::fmt;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
-use laravel::db::{AnyRow, Builder, FromRow};
+use laravel::db::{Builder, FromRow, Row};
 use laravel::model::Model;
 use laravel::pagination::{Paginate, Paginator, SimplePaginator};
 
@@ -332,7 +332,7 @@ async fn models_for<M: Model>(
 struct Key<K>(K);
 
 impl<K: laravel::db::Decode> FromRow for Key<K> {
-    fn from_row(row: &AnyRow) -> laravel::Result<Self> {
+    fn from_row(row: &Row) -> laravel::Result<Self> {
         row.try_get(0usize).map(Key)
     }
 }
