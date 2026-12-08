@@ -157,9 +157,10 @@ pub fn deferred(queries: &[String]) -> bool {
         .iter()
         .position(|sql| sql.starts_with("select `posts`.`id` from `posts`"));
     keys.is_some_and(|keys| {
-        queries[keys + 1..]
-            .iter()
-            .any(|sql| sql.starts_with("select `posts`.*") && sql.contains("`posts`.`id` in ("))
+        queries[keys + 1..].iter().any(|sql| {
+            sql.starts_with("select `posts`.`id`, `posts`.`user_id`")
+                && sql.contains("`posts`.`id` in (")
+        })
     })
 }
 
@@ -185,6 +186,8 @@ pub async fn assert_falls_back(
 pub fn model_queries(recorded: &[String]) -> usize {
     recorded
         .iter()
-        .filter(|sql| sql.starts_with("select `posts`.*") && sql.contains(" in ("))
+        .filter(|sql| {
+            sql.starts_with("select `posts`.`id`, `posts`.`user_id`") && sql.contains(" in (")
+        })
         .count()
 }

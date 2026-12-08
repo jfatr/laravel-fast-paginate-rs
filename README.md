@@ -11,12 +11,12 @@ The result is the same `Paginator` / `SimplePaginator` that the query's own `pag
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.2", features = ["database-sqlite"] }
-laravel-fast-paginate = "0.2"
+laravel = { package = "laravel-rust", version = "0.3", features = ["database-sqlite"] }
+laravel-fast-paginate = "0.3"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.2. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.2.x application. The crate's
+Requires Rust 1.99 and laravel-rust 0.3. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.3.x application. The crate's
 `database-sqlite` (default), `database-postgres` and `database-mysql` features only matter when it
 is built on its own; an application already picks its driver on its own `laravel` dependency.
 
@@ -73,7 +73,7 @@ For `Post::query().filter(..).order_by(Post::title).fast_paginate(15)` on page 3
 ```sql
 select count(*) as `aggregate` from `posts` where ...;                               -- total
 select `posts`.`id` from `posts` where ... order by `posts`.`title` asc limit 15 offset 30;  -- keys
-select `posts`.* from `posts` where ... and `posts`.`id` in (?, ?, ...) order by ...;      -- models
+select `posts`.`id`, `posts`.`title`, ... from `posts` where ... and `posts`.`id` in (?, ?, ...) order by ...;  -- models
 ```
 
 followed by the queries of the eager loads (`with`, `with_count`, ...), as `paginate` runs them.

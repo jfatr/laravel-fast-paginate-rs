@@ -299,7 +299,9 @@ async fn a_key_whose_row_is_gone_fetches_the_page_again() -> laravel::Result<()>
     assert!(deferred(&recorded), "didn't defer: {recorded:#?}");
     let last = recorded.last().unwrap();
     assert!(
-        last.starts_with("select `posts`.*") && last.contains("limit") && !last.contains(" in ("),
+        last.starts_with("select `posts`.`id`, `posts`.`user_id`")
+            && last.contains("limit")
+            && !last.contains(" in ("),
         "the standard paginator didn't fetch the page again: {recorded:#?}"
     );
 
@@ -309,7 +311,9 @@ async fn a_key_whose_row_is_gone_fetches_the_page_again() -> laravel::Result<()>
     assert!(deferred(&recorded), "didn't defer: {recorded:#?}");
     let last = recorded.last().unwrap();
     assert!(
-        last.starts_with("select `posts`.*") && last.contains("limit") && !last.contains(" in ("),
+        last.starts_with("select `posts`.`id`, `posts`.`user_id`")
+            && last.contains("limit")
+            && !last.contains(" in ("),
         "the standard paginator didn't fetch the page again: {recorded:#?}"
     );
     Ok(())
