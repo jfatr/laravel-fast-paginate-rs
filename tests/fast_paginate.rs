@@ -1,5 +1,5 @@
 //! `fast_paginate` and `simple_fast_paginate` against the query's own `paginate` and
-//! `simple_paginate`, on in-memory SQLite.
+//! `simple_paginate`.
 
 #![allow(missing_docs)]
 
@@ -40,7 +40,7 @@ async fn assert_every_page_defers(query: impl Fn() -> db::Builder<Post>) -> lara
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn pages_by_key_match_paginate() -> laravel::Result<()> {
     assert_every_page_defers(|| Post::query().order_by(Post::id)).await
 }
@@ -48,11 +48,12 @@ async fn pages_by_key_match_paginate() -> laravel::Result<()> {
 #[laravel::test(app = sqlite)]
 async fn an_unordered_query_matches_paginate() -> laravel::Result<()> {
     // Without an ordering, the rows come in the order the database picks. SQLite picks the same one
-    // for both queries here; another database or plan may not, as documented.
+    // for both queries here; another database or plan may not, as documented (MySQL reads the
+    // keys through the `user_id` index), so this runs on SQLite only.
     assert_every_page_defers(Post::query).await
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn orderings_with_ties_keep_their_order() -> laravel::Result<()> {
     assert_every_page_defers(|| {
         Post::query()
@@ -63,7 +64,7 @@ async fn orderings_with_ties_keep_their_order() -> laravel::Result<()> {
     .await
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn filters_and_eager_loads_are_kept() -> laravel::Result<()> {
     assert_every_page_defers(|| {
         Post::query()
@@ -90,7 +91,7 @@ async fn filters_and_eager_loads_are_kept() -> laravel::Result<()> {
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn joins_are_kept() -> laravel::Result<()> {
     assert_every_page_defers(|| {
         Post::query()
@@ -102,7 +103,7 @@ async fn joins_are_kept() -> laravel::Result<()> {
     .await
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_join_that_repeats_rows_repeats_their_models() -> laravel::Result<()> {
     // One row per comment: the same post appears once per comment, as with `paginate`.
     assert_every_page_defers(|| {
@@ -114,7 +115,7 @@ async fn a_join_that_repeats_rows_repeats_their_models() -> laravel::Result<()> 
     .await
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn relation_queries_defer() -> laravel::Result<()> {
     let user = User::query().find_or_fail(2).await?;
     assert_every_page_defers(|| user.posts().order_by(Post::views).order_by(Post::id)).await?;
@@ -135,28 +136,30 @@ async fn relation_queries_defer() -> laravel::Result<()> {
     assert_every_page_defers(tagged).await
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn the_querys_own_limit_and_offset_are_replaced_as_paginate_does() -> laravel::Result<()> {
     assert_every_page_defers(|| Post::query().order_by(Post::id).limit(3).offset(30)).await
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn grouped_queries_fall_back_to_paginate() -> laravel::Result<()> {
-    assert_falls_back(|| Post::query().group_by([Post::title]).order_by(Post::title)).await
+    // Grouped by the key, so PostgreSQL and MySQL accept the other selected columns.
+    assert_falls_back(|| Post::query().group_by([Post::id]).order_by(Post::title)).await
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn having_falls_back_to_paginate() -> laravel::Result<()> {
     assert_falls_back(|| {
         Post::query()
             .group_by([Post::id])
-            .having(Post::views.gt(5))
+            // A grouped column: MySQL refuses one the `count` query's derived table doesn't select.
+            .having(Post::id.gt(5))
             .order_by(Post::id)
     })
     .await
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn unions_fall_back_to_paginate() -> laravel::Result<()> {
     assert_falls_back(|| {
         db::union([
@@ -168,7 +171,7 @@ async fn unions_fall_back_to_paginate() -> laravel::Result<()> {
     .await
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn distinct_queries_fall_back_to_paginate() -> laravel::Result<()> {
     assert_falls_back(|| {
         Post::query()
@@ -179,7 +182,7 @@ async fn distinct_queries_fall_back_to_paginate() -> laravel::Result<()> {
     .await
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn subqueries_with_grouping_still_defer() -> laravel::Result<()> {
     assert_every_page_defers(|| {
         let commented = db::table("comments")
@@ -193,7 +196,7 @@ async fn subqueries_with_grouping_still_defer() -> laravel::Result<()> {
     .await
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn an_empty_result_matches_paginate() -> laravel::Result<()> {
     let queries = record_queries();
     let query = || Post::query().filter(Post::views.gt(1000));
@@ -208,7 +211,7 @@ async fn an_empty_result_matches_paginate() -> laravel::Result<()> {
     Ok(())
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_page_name_names_the_pages_of_both_paginators() -> laravel::Result<()> {
     let query = || Post::query().order_by(Post::id);
     let fast = query()
@@ -245,7 +248,7 @@ async fn a_page_name_names_the_pages_of_both_paginators() -> laravel::Result<()>
 
 #[tokio::test]
 async fn the_requests_page_and_query_string_reach_both_paginators() {
-    let app = sqlite();
+    let app = app();
     // The same response, but for the route's own path in the page URLs.
     let body = async |path: &str, other: &str| {
         app.get(path)
@@ -273,11 +276,11 @@ async fn the_requests_page_and_query_string_reach_both_paginators() {
     }
 }
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_key_whose_row_is_gone_fetches_the_page_again() -> laravel::Result<()> {
     // `random()` runs again in the model query, so it drops some of the page's rows, as a row
     // deleted between the two queries would. A row can't be deleted in between: `db::listen` is
-    // synchronous and the test database is one in-memory connection. All 40 rows survive with a
+    // synchronous and the test runs on one connection. All 40 rows survive with a
     // chance of 2^-40, and fewer than 40 of the 1040 rows match with a far smaller one.
     db::query!(
         "insert into posts (user_id, title, views)
@@ -286,11 +289,12 @@ async fn a_key_whose_row_is_gone_fetches_the_page_again() -> laravel::Result<()>
     )
     .statement()
     .await?;
-    let query = || {
-        Post::query()
-            .filter(db::raw!("abs(random()) % 2 = 0"))
-            .order_by(Post::id)
+    let half = match driver() {
+        db::Driver::Postgres => db::raw!("random() < 0.5"),
+        db::Driver::MySql | db::Driver::MariaDb => db::raw!("rand() < 0.5"),
+        db::Driver::Sqlite => db::raw!("abs(random()) % 2 = 0"),
     };
+    let query = || Post::query().filter(half.clone()).order_by(Post::id);
     let queries = record_queries();
 
     let page = query().fast_paginate(40).await?;

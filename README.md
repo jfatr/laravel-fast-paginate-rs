@@ -151,5 +151,16 @@ compile also takes the standard paginator, which reports the same error.
 ## Development
 
 `scripts/check` runs every check a change must pass: formatting, clippy with `-D warnings`, the unit
-and integration tests (in-memory SQLite), doctests and docs. See [`AGENTS.md`](AGENTS.md) for the
-conventions.
+and integration tests (in-memory SQLite), doctests and docs. The same tests run on PostgreSQL or
+MySQL when a server URL is set, with the driver's feature and one thread (every test refreshes the
+one server database):
+
+```sh
+POSTGRES_URL=postgres://postgres:postgres@localhost/fast_paginate \
+    cargo test --features database-postgres -- --test-threads=1
+MYSQL_URL=mysql://root:root@localhost/fast_paginate \
+    cargo test --features database-mysql -- --test-threads=1
+```
+
+The tests of SQLite's own SQL (an unordered query, `collate "nocase"`, a `0_3` position, a title
+that isn't text) always run on SQLite. See [`AGENTS.md`](AGENTS.md) for the conventions.

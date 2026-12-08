@@ -8,16 +8,21 @@ use common::*;
 use laravel::db;
 use laravel_fast_paginate::FastPaginate;
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_page_past_the_bind_limit_matches_paginate() -> laravel::Result<()> {
-    // SQLite binds at most 32766 parameters per statement by default.
-    db::query!(
-        "insert into posts (user_id, title, views)
-         with recursive n(i) as (select 1 union all select i + 1 from n where i < 33000)
-         select 1, 'Bulk', i from n"
-    )
-    .statement()
-    .await?;
+    // SQLite binds at most 32766 parameters per statement by default. The rows go in a thousand
+    // at a time: MySQL stops a recursive query after 1000 iterations by default.
+    for start in (1..=33_000_i64).step_by(1000) {
+        let rows: Vec<db::Values> = (start..start + 1000)
+            .map(|views| {
+                db::Values::new()
+                    .set("user_id", 1)
+                    .set("title", "Bulk")
+                    .set("views", views)
+            })
+            .collect();
+        db::table("posts").insert(rows).await?;
+    }
     let query = || Post::query().order_by(Post::id);
     let queries = record_queries();
 

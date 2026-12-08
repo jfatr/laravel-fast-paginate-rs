@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 
-#[laravel::test(app = sqlite)]
+#[laravel::test(app = app)]
 async fn a_filter_near_the_bind_limit_falls_back_to_paginate() -> laravel::Result<()> {
     // SQLite binds at most 32766 parameters per statement by default: the filter takes them all,
     // so the model query has no room left for the page's keys.
