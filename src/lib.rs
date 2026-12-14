@@ -282,10 +282,10 @@ async fn models_for<M: Model>(
     }
     // Count occurrences while collecting distinct keys in page order. Borrow the
     // paginator's keys until find_many needs an owned batch.
-    let mut left = HashMap::with_capacity(keys.len());
+    let mut positions = HashMap::with_capacity(keys.len());
     let mut unique = Vec::with_capacity(keys.len());
     for Key(key) in keys {
-        let count = left.entry(key).or_insert(0usize);
+        let (_, count) = positions.entry(key).or_insert((unique.len(), 0usize));
         if *count == 0 {
             unique.push(key);
         }
@@ -300,27 +300,31 @@ async fn models_for<M: Model>(
     };
     // Each chunk binds at most `keys_per_query` keys besides the query's own values, under every
     // driver's limit of bound parameters per statement, as `paginate` binds none per row.
-    let mut by_key: HashMap<M::Key, M> = HashMap::with_capacity(unique.len());
+    // Allocate one model slot per distinct key, even when a join repeats rows.
+    let mut slots = vec![None; unique.len()];
     for chunk in unique.chunks(keys_per_query) {
         let models = query
             .clone()
             .find_many(chunk.iter().copied().cloned().collect::<Vec<_>>())
             .await?;
-        by_key.extend(
-            models
-                .into_iter()
-                .map(|model| (M::META.key.get(&model).clone(), model)),
-        );
+        for model in models {
+            if let Some(&(index, _)) = positions.get(M::META.key.get(&model)) {
+                slots[index] = Some(model);
+            }
+        }
     }
 
     let mut models = Vec::with_capacity(keys.len());
     for Key(key) in keys {
-        let count = left.entry(key).or_default();
+        let Some((index, count)) = positions.get_mut(key) else {
+            return Ok(None);
+        };
+        let slot = &mut slots[*index];
         *count -= 1;
         let model = if *count == 0 {
-            by_key.remove(key)
+            slot.take()
         } else {
-            by_key.get(key).cloned()
+            slot.clone()
         };
         let Some(model) = model else {
             return Ok(None);

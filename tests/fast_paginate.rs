@@ -116,6 +116,20 @@ async fn a_join_that_repeats_rows_repeats_their_models() -> laravel::Result<()> 
 }
 
 #[laravel::test(app = app)]
+async fn interleaved_join_rows_keep_their_page_positions() -> laravel::Result<()> {
+    // The first three posts have one, two and three comments respectively.
+    // Ordering by comment text separates repeated keys within the same page.
+    assert_every_page_defers(|| {
+        Post::query()
+            .join("comments", col("comments.post_id").eq(Post::id))
+            .filter(Post::id.lt(4))
+            .order_by(col("comments.body"))
+            .order_by(col("comments.id"))
+    })
+    .await
+}
+
+#[laravel::test(app = app)]
 async fn relation_queries_defer() -> laravel::Result<()> {
     let user = User::query().find_or_fail(2).await?;
     assert_every_page_defers(|| user.posts().order_by(Post::views).order_by(Post::id)).await?;
