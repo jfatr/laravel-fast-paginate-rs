@@ -160,14 +160,14 @@ impl Plan {
         let Ok(sql) = query.to_sql() else {
             return Self::Standard;
         };
-        let shape = Shape::of(sql.text());
-        if !shape.defers() {
-            return Self::Standard;
-        }
         // The model query binds the page's keys besides the query's own values; the compiler
         // writes its offset and limit into the SQL.
         let room = BIND_LIMIT.saturating_sub(sql.bindings().len());
         if room == 0 {
+            return Self::Standard;
+        }
+        let shape = Shape::of(sql.text());
+        if !shape.defers() {
             return Self::Standard;
         }
         Self::Deferred(Models {

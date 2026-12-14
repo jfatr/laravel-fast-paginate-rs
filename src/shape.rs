@@ -5,15 +5,17 @@
 //! deferred join is safe: a query it can't read takes the standard paginator, which is always
 //! correct.
 
+use std::borrow::Cow;
+
 /// One token of compiled SQL, with how deep inside parentheses it sits.
 #[derive(Debug, PartialEq, Eq)]
-enum Token {
+enum Token<'a> {
     /// A keyword or an unquoted identifier, lowercased.
-    Word(String),
+    Word(Cow<'a, str>),
     /// A quoted identifier (`"name"` or `` `name` ``), unquoted and unescaped.
-    Quoted(String),
+    Quoted(Cow<'a, str>),
     /// A string literal (`'text'`), unquoted and unescaped.
-    Text(String),
+    Text(Cow<'a, str>),
     /// A numeric literal.
     Number,
     /// A dot between qualified names.
@@ -61,56 +63,52 @@ impl Shape {
                 ..Self::default()
             };
         };
-        let top: Vec<(usize, &Token)> = tokens
+        let mut top = tokens
             .iter()
             .enumerate()
             .filter(|(_, (depth, _))| *depth == 0)
             .map(|(index, (_, token))| (index, token))
-            .collect();
-        let word_at = |position: usize| match top.get(position) {
-            Some((_, Token::Word(word))) => Some(word.as_str()),
-            _ => None,
-        };
-
-        let mut shape = Self {
-            distinct: word_at(0) == Some("select") && word_at(1) == Some("distinct"),
-            ..Self::default()
-        };
+            .enumerate();
+        let mut shape = Self::default();
         let mut aliases = Vec::new();
-        let mut in_select_list = word_at(0) == Some("select");
+        let mut in_select_list = false;
         let mut order_by_start = None;
-        for (position, (index, token)) in top.iter().enumerate() {
+        while let Some((position, (index, token))) = top.next() {
             let Token::Word(word) = token else { continue };
-            match word.as_str() {
+            // Only a few keywords need lookahead. Keep nested tokens for ORDER BY expressions.
+            let ahead = |offset| match top.clone().nth(offset) {
+                Some((_, (_, Token::Word(next)))) => Some(next.as_ref()),
+                _ => None,
+            };
+            match word.as_ref() {
+                "select" if position == 0 => {
+                    in_select_list = true;
+                    shape.distinct = ahead(0) == Some("distinct");
+                }
                 "from" => in_select_list = false,
                 "as" if in_select_list => {
                     if let Some(alias) = tokens.get(index + 1).and_then(|(_, token)| name(token)) {
                         aliases.push(alias);
                     }
                 }
-                "group" if word_at(position + 1) == Some("by") => shape.group_by = true,
+                "group" if ahead(0) == Some("by") => shape.group_by = true,
                 "having" => shape.having = true,
                 "union" | "intersect" | "except" => shape.compound = true,
-                "order" if word_at(position + 1) == Some("by") => order_by_start = Some(index + 2),
+                "order" if ahead(0) == Some("by") => order_by_start = Some(index + 2),
                 "limit" | "offset" | "for" | "fetch" | "lock" => {
-                    shape.limited |= matches!(word.as_str(), "limit" | "offset");
-                    shape.locks |= match word.as_str() {
+                    shape.limited |= matches!(word.as_ref(), "limit" | "offset");
+                    shape.locks |= match word.as_ref() {
                         "for" => matches!(
-                            (
-                                word_at(position + 1),
-                                word_at(position + 2),
-                                word_at(position + 3)
-                            ),
+                            (ahead(0), ahead(1), ahead(2)),
                             (Some("update" | "share"), _, _)
                                 | (Some("key"), Some("share"), _)
                                 | (Some("no"), Some("key"), Some("update"))
                         ),
-                        "lock" => word_at(position + 1) == Some("in"),
+                        "lock" => ahead(0) == Some("in"),
                         _ => false,
                     };
                     if let Some(start) = order_by_start.take() {
-                        shape.orders_by_select |=
-                            orders_by_select(&tokens[start..*index], &aliases);
+                        shape.orders_by_select |= orders_by_select(&tokens[start..index], &aliases);
                     }
                 }
                 _ => {}
@@ -137,7 +135,7 @@ impl Shape {
 }
 
 /// The name a token stands for, when it is an identifier.
-fn name(token: &Token) -> Option<&str> {
+fn name<'a>(token: &'a Token<'_>) -> Option<&'a str> {
     match token {
         Token::Word(word) => Some(word),
         Token::Quoted(name) => Some(name),
@@ -149,7 +147,7 @@ fn name(token: &Token) -> Option<&str> {
 /// `aliases` without a table qualifier, or it names nothing at all (`3`, `+2`, `(2)`, `?`), which
 /// SQL may read as a column position. Reading too much here only costs the deferred join, never
 /// a wrong page.
-fn orders_by_select(ordering: &[(usize, Token)], aliases: &[&str]) -> bool {
+fn orders_by_select(ordering: &[(usize, Token<'_>)], aliases: &[&str]) -> bool {
     ordering
         .split(|(depth, token)| *depth == 0 && *token == Token::Comma)
         .any(|term| names_alias(term, aliases) || !names_anything(term))
@@ -157,7 +155,7 @@ fn orders_by_select(ordering: &[(usize, Token)], aliases: &[&str]) -> bool {
 
 /// Whether `term` names a column or a function: a quoted identifier, or a word other than the
 /// ordering's own keywords and the collation after `collate`.
-fn names_anything(term: &[(usize, Token)]) -> bool {
+fn names_anything(term: &[(usize, Token<'_>)]) -> bool {
     let mut index = 0;
     while let Some((_, token)) = term.get(index) {
         index += 1;
@@ -176,7 +174,7 @@ fn names_anything(term: &[(usize, Token)]) -> bool {
                 }
             }
             Token::Word(word)
-                if matches!(word.as_str(), "asc" | "desc" | "nulls" | "first" | "last") => {}
+                if matches!(word.as_ref(), "asc" | "desc" | "nulls" | "first" | "last") => {}
             Token::Word(_) | Token::Quoted(_) => return true,
             _ => {}
         }
@@ -186,7 +184,7 @@ fn names_anything(term: &[(usize, Token)]) -> bool {
 }
 
 /// Whether `ordering` names one of `aliases` without a table qualifier, at any depth.
-fn names_alias(ordering: &[(usize, Token)], aliases: &[&str]) -> bool {
+fn names_alias(ordering: &[(usize, Token<'_>)], aliases: &[&str]) -> bool {
     ordering.iter().enumerate().any(|(index, (_, token))| {
         let qualified = matches!(ordering.get(index + 1), Some((_, Token::Dot)))
             || index
@@ -207,8 +205,8 @@ fn names_alias(ordering: &[(usize, Token)], aliases: &[&str]) -> bool {
 /// operators), a dollar-quoted string (`$$`, `$tag$`, not the `$1` placeholder), a backslash inside
 /// quotes (an escape on MySQL, a plain character elsewhere), an unclosed quote, or unbalanced
 /// parentheses. These are the lexical states that `db::raw!` accepts in raw SQL.
-fn tokenize(sql: &str) -> Option<Vec<(usize, Token)>> {
-    let mut tokens: Vec<(usize, Token)> = Vec::new();
+fn tokenize(sql: &str) -> Option<Vec<(usize, Token<'_>)>> {
+    let mut tokens: Vec<(usize, Token<'_>)> = Vec::new();
     let mut depth = 0usize;
     let mut chars = sql.char_indices().peekable();
     while let Some((start, character)) = chars.next() {
@@ -237,7 +235,7 @@ fn tokenize(sql: &str) -> Option<Vec<(usize, Token)>> {
             '.' => Token::Dot,
             ',' => Token::Comma,
             '\'' | '"' | '`' => {
-                let text = quoted(&mut chars, character)?;
+                let text = quoted(sql, &mut chars, start + 1, character)?;
                 if text.contains('\\') && !is_sqlite_like_escape(&tokens, character, &text) {
                     return None;
                 }
@@ -263,7 +261,12 @@ fn tokenize(sql: &str) -> Option<Vec<(usize, Token)>> {
                     end = index + next.len_utf8();
                     chars.next();
                 }
-                Token::Word(sql[start..end].to_ascii_lowercase())
+                let word = &sql[start..end];
+                Token::Word(if word.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    Cow::Owned(word.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(word)
+                })
             }
             c if c.is_whitespace() => continue,
             _ => Token::Other,
@@ -284,7 +287,7 @@ fn is_dollar_quote_tag(tag: &str) -> bool {
 
 /// Whether the quoted `text` is the `escape '\'` that laravel-rust's SQLite compiler writes after
 /// a `like` for `contains`, `starts_with`, and `ends_with`, where the backslash is one character.
-fn is_sqlite_like_escape(tokens: &[(usize, Token)], quote: char, text: &str) -> bool {
+fn is_sqlite_like_escape(tokens: &[(usize, Token<'_>)], quote: char, text: &str) -> bool {
     quote == '\''
         && text == "\\"
         && matches!(tokens.last(), Some((_, Token::Word(word))) if word == "escape")
@@ -292,28 +295,56 @@ fn is_sqlite_like_escape(tokens: &[(usize, Token)], quote: char, text: &str) -> 
 
 /// Read up to the closing `quote`, where a doubled quote stands for one, and return the text, or
 /// `None` when the quote never closes.
-fn quoted(
-    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+fn quoted<'a>(
+    sql: &'a str,
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'a>>,
+    mut start: usize,
     quote: char,
-) -> Option<String> {
+) -> Option<Cow<'a, str>> {
     let mut text = String::new();
-    while let Some((_, character)) = chars.next() {
-        if character == quote {
-            if chars.peek().is_some_and(|&(_, next)| next == quote) {
-                chars.next();
-            } else {
-                return Some(text);
-            }
+    while let Some((index, character)) = chars.next() {
+        if character != quote {
+            continue;
         }
-        text.push(character);
+        if let Some((next, _)) = chars.next_if(|&(_, c)| c == quote) {
+            text.push_str(&sql[start..next]);
+            start = next + 1;
+        } else if text.is_empty() {
+            return Some(Cow::Borrowed(&sql[start..index]));
+        } else {
+            text.push_str(&sql[start..index]);
+            return Some(Cow::Owned(text));
+        }
     }
-
     None
 }
 
 #[cfg(test)]
 mod tests {
     use super::Shape;
+
+    #[test]
+    fn plain_tokens_borrow_sql_and_escaped_quotes_are_decoded() {
+        use super::{Token, tokenize};
+        use std::borrow::Cow;
+
+        let sql = r#"select "café", 'λ', "a""β""c", 'it''s', `x``y` FROM t"#;
+        let tokens = tokenize(sql).unwrap();
+        assert!(matches!(tokens[0].1, Token::Word(Cow::Borrowed("select"))));
+        assert!(matches!(tokens[1].1, Token::Quoted(Cow::Borrowed("café"))));
+        assert!(matches!(tokens[3].1, Token::Text(Cow::Borrowed("λ"))));
+        assert_eq!(tokens[5].1, Token::Quoted("a\"β\"c".into()));
+        assert_eq!(tokens[7].1, Token::Text("it's".into()));
+        assert_eq!(tokens[9].1, Token::Quoted("x`y".into()));
+        assert_eq!(tokens[10].1, Token::Word("from".into()));
+    }
+
+    #[test]
+    fn escaped_aliases_remain_visible_inside_order_expressions() {
+        let sql = r#"SELECT x AS "a""β""c" FROM t ORDER BY lower("A""β""C") LIMIT 10"#;
+        let shape = Shape::of(sql);
+        assert!(shape.orders_by_select && shape.limited && !shape.defers());
+    }
 
     #[test]
     fn a_plain_ordered_query_defers() {
