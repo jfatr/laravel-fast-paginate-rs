@@ -19,3 +19,13 @@ async fn an_ordering_by_position_with_a_quoted_collation_falls_back_to_paginate(
     })
     .await
 }
+
+#[laravel::test(app = sqlite)]
+async fn a_bracketed_collation_does_not_hide_a_column_position() -> laravel::Result<()> {
+    assert_falls_back(|| {
+        Post::query()
+            .order_by(db::raw!("3 collate [nocase]").desc())
+            .order_by(Post::id)
+    })
+    .await
+}

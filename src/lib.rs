@@ -47,7 +47,7 @@
 
 mod shape;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
@@ -248,7 +248,7 @@ impl<P: Send + 'static> FastPage<P> {
         Self::new(move |page, name| {
             Box::pin(async move {
                 let keys = keys.options(page, name.clone()).await?;
-                match models_for(query, models, &keys.keys()).await? {
+                match models_for(query, models, keys.keys()).await? {
                     Some(models) => Ok(keys.place(models)),
                     None => standard.options(page, name).await,
                 }
@@ -275,17 +275,22 @@ async fn models_for<M: Model>(
         limited,
         keys_per_query,
     }: Models,
-    keys: &[M::Key],
+    keys: &[Key<M::Key>],
 ) -> laravel::Result<Option<Vec<M>>> {
     if keys.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let mut seen = HashSet::new();
-    let unique: Vec<M::Key> = keys
-        .iter()
-        .filter(|key| seen.insert(*key))
-        .cloned()
-        .collect();
+    // Count occurrences while collecting distinct keys in page order. Borrow the
+    // paginator's keys until find_many needs an owned batch.
+    let mut left = HashMap::with_capacity(keys.len());
+    let mut unique = Vec::with_capacity(keys.len());
+    for Key(key) in keys {
+        let count = left.entry(key).or_insert(0usize);
+        if *count == 0 {
+            unique.push(key);
+        }
+        *count += 1;
+    }
     // The page's own limit and offset replaced the query's in the key query; this query must not
     // keep them either. `i64::MAX` is the largest limit that every database takes.
     let query = if limited {
@@ -297,7 +302,10 @@ async fn models_for<M: Model>(
     // driver's limit of bound parameters per statement, as `paginate` binds none per row.
     let mut by_key: HashMap<M::Key, M> = HashMap::with_capacity(unique.len());
     for chunk in unique.chunks(keys_per_query) {
-        let models = query.clone().find_many(chunk.to_vec()).await?;
+        let models = query
+            .clone()
+            .find_many(chunk.iter().copied().cloned().collect::<Vec<_>>())
+            .await?;
         by_key.extend(
             models
                 .into_iter()
@@ -305,12 +313,8 @@ async fn models_for<M: Model>(
         );
     }
 
-    let mut left: HashMap<&M::Key, usize> = HashMap::new();
-    for key in keys {
-        *left.entry(key).or_default() += 1;
-    }
     let mut models = Vec::with_capacity(keys.len());
-    for key in keys {
+    for Key(key) in keys {
         let count = left.entry(key).or_default();
         *count -= 1;
         let model = if *count == 0 {
@@ -343,7 +347,7 @@ trait KeyPage<K> {
     type Of<M>;
 
     /// The keys on the page, in order.
-    fn keys(&self) -> Vec<K>;
+    fn keys(&self) -> &[Key<K>];
 
     /// The page with `models`, one per key and in the keys' order, in place of the keys.
     fn place<M>(self, models: Vec<M>) -> Self::Of<M>;
@@ -356,11 +360,11 @@ fn next<M>(models: &mut std::vec::IntoIter<M>) -> M {
         .unwrap_or_else(|| unreachable!("`models_for` returns one model per key"))
 }
 
-impl<K: Clone> KeyPage<K> for Paginator<Key<K>> {
+impl<K> KeyPage<K> for Paginator<Key<K>> {
     type Of<M> = Paginator<M>;
 
-    fn keys(&self) -> Vec<K> {
-        self.items().iter().map(|key| key.0.clone()).collect()
+    fn keys(&self) -> &[Key<K>] {
+        self.items()
     }
 
     fn place<M>(self, models: Vec<M>) -> Paginator<M> {
@@ -369,11 +373,11 @@ impl<K: Clone> KeyPage<K> for Paginator<Key<K>> {
     }
 }
 
-impl<K: Clone> KeyPage<K> for SimplePaginator<Key<K>> {
+impl<K> KeyPage<K> for SimplePaginator<Key<K>> {
     type Of<M> = SimplePaginator<M>;
 
-    fn keys(&self) -> Vec<K> {
-        self.items().iter().map(|key| key.0.clone()).collect()
+    fn keys(&self) -> &[Key<K>] {
+        self.items()
     }
 
     fn place<M>(self, models: Vec<M>) -> SimplePaginator<M> {

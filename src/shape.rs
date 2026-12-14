@@ -95,7 +95,16 @@ impl Shape {
                 "limit" | "offset" | "for" | "fetch" | "lock" => {
                     shape.limited |= matches!(word.as_str(), "limit" | "offset");
                     shape.locks |= match word.as_str() {
-                        "for" => matches!(word_at(position + 1), Some("update" | "share")),
+                        "for" => matches!(
+                            (
+                                word_at(position + 1),
+                                word_at(position + 2),
+                                word_at(position + 3)
+                            ),
+                            (Some("update" | "share"), _, _)
+                                | (Some("key"), Some("share"), _)
+                                | (Some("no"), Some("key"), Some("update"))
+                        ),
                         "lock" => word_at(position + 1) == Some("in"),
                         _ => false,
                     };
@@ -184,8 +193,9 @@ fn names_alias(ordering: &[(usize, Token)], aliases: &[&str]) -> bool {
                 .checked_sub(1)
                 .is_some_and(|previous| matches!(ordering[previous].1, Token::Dot));
         let matches = match token {
-            Token::Quoted(name) => aliases.contains(&name.as_str()),
-            Token::Word(word) => aliases.iter().any(|alias| alias.eq_ignore_ascii_case(word)),
+            Token::Quoted(word) | Token::Word(word) => {
+                aliases.iter().any(|alias| alias.eq_ignore_ascii_case(word))
+            }
             _ => false,
         };
         matches && !qualified
@@ -221,6 +231,9 @@ fn tokenize(sql: &str) -> Option<Vec<(usize, Token)>> {
             {
                 return None;
             }
+            // SQLite quotes names with brackets, while PostgreSQL uses them for
+            // subscripts. Treating the contents as words can hide a positional ordering.
+            '[' | ']' => return None,
             '.' => Token::Dot,
             ',' => Token::Comma,
             '\'' | '"' | '`' => {
@@ -345,6 +358,7 @@ mod tests {
 
         let mysql = "select `x` as `score` from `posts` order by `score` desc";
         assert!(Shape::of(mysql).orders_by_select);
+        assert!(Shape::of("select x as `Score` from posts order by `SCORE`").orders_by_select);
     }
 
     #[test]
@@ -390,6 +404,8 @@ mod tests {
         for lock in [
             "for update",
             "for update nowait",
+            "for no key update",
+            "for key share",
             "for share skip locked",
             "lock in share mode",
         ] {
@@ -403,6 +419,7 @@ mod tests {
     #[test]
     fn sql_that_the_reader_cannot_follow_falls_back() {
         for sql in [
+            "select * from posts order by 3 collate [nocase]",
             "select * from `posts` where 1 = 1 /* ( */ group by `posts`.`title`",
             "select * from `posts` where 1 = 1 -- (\n group by `title`",
             "select * from `posts` where 1 = 1 # (\n group by `title`",
