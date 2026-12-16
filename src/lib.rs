@@ -282,8 +282,8 @@ async fn models_for<M: Model>(
     }
     // Count occurrences while collecting distinct keys in page order. Borrow the
     // paginator's keys until find_many needs an owned batch.
-    let mut positions = HashMap::with_capacity(keys.len());
-    let mut unique = Vec::with_capacity(keys.len());
+    let mut positions = HashMap::new();
+    let mut unique = Vec::new();
     for Key(key) in keys {
         let (_, count) = positions.entry(key).or_insert((unique.len(), 0usize));
         if *count == 0 {

@@ -48,7 +48,7 @@ pub(crate) struct Shape {
     /// take on rows that the page doesn't hold.
     pub(crate) locks: bool,
     /// SQL that the tokenizer can't read exactly: a comment, a dollar-quoted string, a backslash
-    /// inside quotes, an unclosed quote, or unbalanced parentheses.
+    /// inside quotes, square brackets outside quotes, an unclosed quote, or unbalanced parentheses.
     pub(crate) unreadable: bool,
     /// A top-level `limit` or `offset`, which pagination replaces with its own.
     pub(crate) limited: bool,
@@ -203,8 +203,10 @@ fn names_alias(ordering: &[(usize, Token<'_>)], aliases: &[&str]) -> bool {
 /// Split `sql` into tokens, each with its parenthesis depth, or `None` when the SQL has a part
 /// that this reader can't follow exactly: a comment (`--`, `/*`, `#` other than the `#>` and `#-`
 /// operators), a dollar-quoted string (`$$`, `$tag$`, not the `$1` placeholder), a backslash inside
-/// quotes (an escape on MySQL, a plain character elsewhere), an unclosed quote, or unbalanced
-/// parentheses. These are the lexical states that `db::raw!` accepts in raw SQL.
+/// quotes (an escape on MySQL, a plain character elsewhere), square brackets outside quotes (a
+/// quoted name on SQLite, a subscript on PostgreSQL, either of which can hide a column position),
+/// an unclosed quote, or unbalanced parentheses. These are the lexical states that `db::raw!`
+/// accepts in raw SQL.
 fn tokenize(sql: &str) -> Option<Vec<(usize, Token<'_>)>> {
     let mut tokens: Vec<(usize, Token<'_>)> = Vec::new();
     let mut depth = 0usize;

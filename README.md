@@ -66,9 +66,6 @@ let page = Post::query()
     .await?;
 ```
 
-For example, SQLite’s `order by 3 collate [nocase]` refers to the third selected column.
-Both fast methods use standard pagination here because a key-only query has just one column.
-
 ## How it works
 
 For `Post::query().filter(..).order_by(Post::title).fast_paginate(15)` on page 3, the crate runs:
@@ -115,7 +112,8 @@ are this crate's own (see the table below):
 - a row lock (`lock_for_update`, `shared_lock`): the model query would lock rows that the page
   doesn't hold;
 - raw SQL that the crate can't read exactly: a comment, a dollar-quoted string, a backslash inside
-  quotes, square brackets outside quotes, or unbalanced parentheses;
+  quotes, square brackets outside quotes, or unbalanced parentheses. Brackets can hide a column
+  position: in SQLite's `order by 3 collate [nocase]`, `3` is the third selected column;
 - so many bound values of its own (a long `is_in`, say) that the page's keys wouldn't fit in the
   model query under the smallest limit of bound parameters per statement.
 
