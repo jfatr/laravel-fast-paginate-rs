@@ -11,7 +11,7 @@ use laravel::testing::prelude::*;
 use laravel_fast_paginate::FastPaginate;
 
 /// Every page of `query`, one past the last included, matches the standard paginator, through
-/// the deferred join. A page past the last runs only the count, as `paginate` does.
+/// the deferred join (simple pages too). A page past the last runs only the count, as `paginate` does.
 async fn assert_every_page_defers(query: impl Fn() -> db::Builder<Post>) -> laravel::Result<()> {
     let queries = record_queries();
     for page in 1..=6 {
@@ -33,7 +33,15 @@ async fn assert_every_page_defers(query: impl Fn() -> db::Builder<Post>) -> lara
         let standard = query().paginate(7).page(page).await?;
         assert_same(&fast, &standard);
 
+        take(&queries);
         let fast = query().simple_fast_paginate(7).page(page).await?;
+        let recorded = take(&queries);
+        if !fast.items().is_empty() {
+            assert!(
+                deferred(&recorded),
+                "simple page {page} didn't defer: {recorded:#?}"
+            );
+        }
         let standard = query().simple_paginate(7).page(page).await?;
         assert_same(&fast, &standard);
     }
@@ -110,6 +118,20 @@ async fn a_join_that_repeats_rows_repeats_their_models() -> laravel::Result<()> 
         Post::query()
             .join("comments", col("comments.post_id").eq(Post::id))
             .order_by(Post::id)
+            .order_by(col("comments.id"))
+    })
+    .await
+}
+
+#[laravel::test(app = app)]
+async fn interleaved_join_rows_keep_their_page_positions() -> laravel::Result<()> {
+    // The first three posts have one, two and three comments respectively.
+    // Ordering by comment text separates repeated keys within the same page.
+    assert_every_page_defers(|| {
+        Post::query()
+            .join("comments", col("comments.post_id").eq(Post::id))
+            .filter(Post::id.lt(4))
+            .order_by(col("comments.body"))
             .order_by(col("comments.id"))
     })
     .await

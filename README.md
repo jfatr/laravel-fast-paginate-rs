@@ -112,7 +112,8 @@ are this crate's own (see the table below):
 - a row lock (`lock_for_update`, `shared_lock`): the model query would lock rows that the page
   doesn't hold;
 - raw SQL that the crate can't read exactly: a comment, a dollar-quoted string, a backslash inside
-  quotes, or unbalanced parentheses;
+  quotes, square brackets outside quotes, or unbalanced parentheses. Brackets can hide a column
+  position: in SQLite's `order by 3 collate [nocase]`, `3` is the third selected column;
 - so many bound values of its own (a long `is_in`, say) that the page's keys wouldn't fit in the
   model query under the smallest limit of bound parameters per statement.
 
@@ -135,11 +136,11 @@ compile also takes the standard paginator, which reports the same error.
 | Eager loads and aggregates (`with`, `withCount`) | ✓ | ✓ (`with`, `with_count`, `with_sum`, ...) |
 | Fallback on `groupBy`, `having`, `union` | ✓ | ✓ |
 | Fallback on `distinct` | — | ✓ |
-| Fallback on an ordering by column position (`orderByRaw('3')`) | — | ✓ |
+| Fallback on an ordering by column position, including bracketed collations (`orderByRaw('3')`) | — | ✓ |
 | Fallback on a row lock (`lockForUpdate`, `sharedLock`) | — | ✓ |
 | Fallback on raw SQL it can't read (comments, dollar quotes, backslash escapes) | — (reads the builder's clauses) | ✓ (reads the compiled SQL) |
 | Pages larger than the database's bound-parameter limit | ✓ (`whereIntegerInRaw` inlines integer keys) | ✓ (the model query binds at most 1000 keys at a time, fewer when the query's own values leave less room; falls back to `paginate` when they leave none) |
-| Ordering by a select alias | keeps the aliased column in the key query; fails over to `paginate` if it has bindings | always falls back to `paginate` (model queries have no `addSelect` in laravel-rust) |
+| Ordering by a select alias | keeps the aliased column in the key query; fails over to `paginate` if it has bindings | falls back even for quoted aliases differing only in ASCII case (model queries have no `addSelect` in laravel-rust) |
 | `perPage = -1` fallback | ✓ | — (`per_page` is a `u64`; 0 means 1, as in `paginate`) |
 | Integer keys inlined with `whereIntegerInRaw` | ✓ | — (keys are bound values) |
 | Query's own `limit`/`offset` | replaced by the page's | replaced by the page's, in both queries |
