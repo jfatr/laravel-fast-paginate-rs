@@ -38,7 +38,9 @@
 //! position, raw SQL that the crate can't read exactly (a comment, for one), or so many bound
 //! values of its own that the page's keys wouldn't fit in the model query. So does a page whose row was deleted
 //! between the key query and the model query, so a page never comes back with fewer models than
-//! keys.
+//! keys, and a page with a key stored as text that doesn't read back as the same text, such as a
+//! ULID that laravel-rust 0.3 stored in uppercase and 0.4 binds in lowercase, which could match
+//! another row.
 //!
 //! Rows that tie in the ordering, or a query without one, come in whatever order the database
 //! picks, and the key-only query can pick another one than the full-row query of `paginate`: as in
@@ -52,7 +54,7 @@ use std::fmt;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
-use laravel::db::{Builder, FromRow, Row};
+use laravel::db::{Builder, FromRow, Row, Value};
 use laravel::model::Model;
 use laravel::pagination::{Paginate, Paginator, SimplePaginator};
 
@@ -97,7 +99,12 @@ pub trait FastPaginate<M: Model> {
     fn simple_fast_paginate(&self, per_page: u64) -> FastPage<SimplePaginator<M>>;
 }
 
-impl<M: Model> FastPaginate<M> for Builder<M> {
+/// Every model key that a query binds converts into a [`Value`], the value it binds as: an integer,
+/// a string, a `Uuid`, a `Ulid` or a `Newtype` over one of them.
+impl<M: Model> FastPaginate<M> for Builder<M>
+where
+    M::Key: Into<Value<'static>>,
+{
     #[track_caller]
     fn fast_paginate(&self, per_page: u64) -> FastPage<Paginator<M>> {
         let standard = self.paginate(per_page);
@@ -268,7 +275,8 @@ impl<P: Send + 'static> IntoFuture for FastPage<P> {
 
 /// Fetch the models with `keys`, with the query's columns and relations, in the order of `keys`.
 /// A key that appears twice, as a join can make it, gets a clone of its model. Returns `None` when
-/// a key matches no row, such as a row deleted after the key query.
+/// a key doesn't bind back as the value its row holds, or matches no row, such as a row deleted
+/// after the key query.
 async fn models_for<M: Model>(
     query: Builder<M>,
     Models {
@@ -280,11 +288,14 @@ async fn models_for<M: Model>(
     if keys.is_empty() {
         return Ok(Some(Vec::new()));
     }
+    if keys.iter().any(|key| !key.exact) {
+        return Ok(None);
+    }
     // Count occurrences while collecting distinct keys in page order. Borrow the
     // paginator's keys until find_many needs an owned batch.
     let mut positions = HashMap::new();
     let mut unique = Vec::new();
-    for Key(key) in keys {
+    for Key { key, .. } in keys {
         let (_, count) = positions.entry(key).or_insert((unique.len(), 0usize));
         if *count == 0 {
             unique.push(key);
@@ -315,7 +326,7 @@ async fn models_for<M: Model>(
     }
 
     let mut models = Vec::with_capacity(keys.len());
-    for Key(key) in keys {
+    for Key { key, .. } in keys {
         let Some((index, count)) = positions.get_mut(key) else {
             return Ok(None);
         };
@@ -337,11 +348,35 @@ async fn models_for<M: Model>(
 
 /// A row of the key query: the model's key, alone.
 #[derive(Debug)]
-struct Key<K>(K);
+struct Key<K> {
+    key: K,
+    /// Whether the key binds back as the value the row holds. A key read from text that its type
+    /// rewrites, such as a ULID or UUID stored in uppercase that binds in lowercase, may match
+    /// another row than its own, or none, so its page takes the standard paginator.
+    exact: bool,
+}
 
-impl<K: laravel::db::Decode> FromRow for Key<K> {
+impl<K: laravel::db::Decode + Clone + Into<Value<'static>>> FromRow for Key<K> {
     fn from_row(row: &Row) -> laravel::Result<Self> {
-        row.try_get(0usize).map(Key)
+        let key: K = row.try_get(0usize)?;
+        let exact = binds_as(&key.clone().into(), row.try_get::<String>(0usize).ok());
+        Ok(Self { key, exact })
+    }
+}
+
+/// Whether `value`, the value a key binds as, is the value its row holds, given the row's text when
+/// it reads as text. The drivers bind a `Ulid` and a `Uuid` as their `to_string`, and a PostgreSQL
+/// `uuid` column reads as that same text. Anything else that reads as text is in doubt.
+fn binds_as(value: &Value<'_>, text: Option<String>) -> bool {
+    match (value, text) {
+        (Value::Text(Some(bound)), Some(text)) => **bound == text,
+        (Value::Ulid(Some(bound)), Some(text)) => bound.to_string() == text,
+        (Value::Uuid(Some(bound)), Some(text)) => bound.to_string() == text,
+        // A key that binds as text from a column that doesn't read as text, or a key that doesn't
+        // bind as text from a column that does.
+        (Value::Text(_) | Value::Ulid(_) | Value::Uuid(_), None) | (_, Some(_)) => false,
+        // A key that isn't text, such as an integer, binds as the value it was read from.
+        (_, None) => true,
     }
 }
 
