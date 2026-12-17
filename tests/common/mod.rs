@@ -55,6 +55,27 @@ pub struct Note {
     pub rank: i64,
 }
 
+/// A ULID key that displays in uppercase, as the `ulid` crate does, and binds as the lowercase
+/// `Ulid` it wraps.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, serde::Deserialize, laravel::Newtype,
+)]
+pub struct NoteId(pub laravel::str::Ulid);
+
+impl std::fmt::Display for NoteId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0.to_string().to_uppercase())
+    }
+}
+
+/// The notes again, keyed by a [`NoteId`].
+#[model(table = "notes")]
+pub struct UpperNote {
+    pub id: NoteId,
+    pub title: String,
+    pub rank: i64,
+}
+
 db::migrations!(pub fn migrations = "tests/migrations");
 
 /// The application the behaviour tests run on, with 3 users, 40 posts, their comments and 2 tags:

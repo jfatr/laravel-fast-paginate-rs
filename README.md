@@ -16,7 +16,9 @@ laravel-fast-paginate = "0.4"
 ```
 
 Requires Rust 1.99 and laravel-rust 0.4. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.4.x application. An application still on laravel-rust 0.3 stays on
+so it combines with any 0.4.x application. `fast_paginate` takes any model key that binds as a
+value (`M::Key: Into<laravel::db::Value<'static>>`): an integer, a string, a `Uuid`, a `Ulid` or a
+`Newtype` over one of them, so a function generic over `M: Model` that calls it adds that bound. An application still on laravel-rust 0.3 stays on
 `laravel-fast-paginate = "0.3"` (0.3.1 on crates.io). The crate's
 `database-sqlite` (default), `database-postgres` and `database-mysql` features only matter when it
 is built on its own; an application already picks its driver on its own `laravel` dependency.
@@ -97,6 +99,9 @@ followed by the queries of the eager loads (`with`, `with_count`, ...), as `pagi
   limit.
 - When a key's row is gone by the model query (deleted in between), the page is fetched again with
   the standard paginator, so a page never has fewer models than its total and URLs promise.
+- So is a page with a key stored as text that doesn't read back as the same text: a ULID that
+  laravel-rust 0.3 stored in uppercase reads back, and binds, in lowercase in 0.4 (a UUID stored
+  in uppercase text, too), so the model query could miss its row or match another one.
 
 ### When it falls back to the standard paginator
 
@@ -136,7 +141,7 @@ compile also takes the standard paginator, which reports the same error.
 | Rows that tie in the ordering, or no ordering | may differ from `paginate` | may differ from `paginate` (end the ordering with the key) |
 | Eager loads and aggregates (`with`, `withCount`) | ✓ | ✓ (`with`, `with_count`, `with_sum`, ...) |
 | Constrained eager loads (`with(['posts' => fn])`, `whereHas` + `with`) | ✓ | ✓ (`with_where`, `with_required`, `with_required_where`, `with_count_where`) |
-| String, UUID and ULID keys | ✓ | ✓ (ULID keys that laravel-rust 0.3 stored in uppercase don't match the lowercase keys that 0.4 binds on SQLite and PostgreSQL: such a page falls back to `paginate`) |
+| String, UUID and ULID keys | ✓ | ✓ (a page with a key that doesn't read back as the text it's stored as, such as a ULID that laravel-rust 0.3 stored in uppercase, falls back to `paginate` on every database) |
 | Fallback on `groupBy`, `having`, `union` | ✓ | ✓ |
 | Fallback on `distinct` | — | ✓ |
 | Fallback on an ordering by column position, including bracketed collations (`orderByRaw('3')`) | — | ✓ |
@@ -149,7 +154,7 @@ compile also takes the standard paginator, which reports the same error.
 | Query's own `limit`/`offset` | replaced by the page's | replaced by the page's, in both queries |
 | Row after the page in the simple variant (to tell whether another page follows) | reads its key only | reads its key only through the deferred join (`simple_paginate`, and a query that falls back to it, reads the whole row and fails when it can't be read into the model) |
 | Row deleted between the two queries | page has fewer items | fetches the page again with `paginate` |
-| Relation macros (`$user->posts()->fastPaginate()`) | ✓ | ✓ on any `Builder<M>`: `user.posts()`, `tag.posts().query()` |
+| Relation macros (`$user->posts()->fastPaginate()`) | ✓ | ✓ on any `Builder<M>` whose key binds as a value (`M::Key: Into<laravel::db::Value<'static>>`, every key laravel-rust has): `user.posts()`, `tag.posts().query()` |
 | Scout / cursor pagination | — | — |
 
 ## Development
