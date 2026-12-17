@@ -100,6 +100,49 @@ async fn filters_and_eager_loads_are_kept() -> laravel::Result<()> {
 }
 
 #[laravel::test(app = app)]
+async fn constrained_eager_loads_are_kept() -> laravel::Result<()> {
+    // laravel-rust 0.4: `with_where` filters the loaded relation, `with_required_where` also keeps
+    // only the models with a matching related row (a `where exists` subquery), and
+    // `with_count_where` counts the matching rows.
+    let first = || Comment::body.like("Comment 0 %");
+    assert_every_page_defers(|| {
+        Post::query()
+            .with_where(Post::comments, first())
+            .with_count_where(Post::comments, first())
+            .order_by(Post::title)
+            .order_by(Post::id)
+    })
+    .await?;
+    assert_every_page_defers(|| {
+        Post::query()
+            .with_required_where(Post::comments, Comment::body.like("Comment 2 %"))
+            .order_by(Post::views.desc())
+            .order_by(Post::id)
+    })
+    .await?;
+    assert_every_page_defers(|| {
+        Post::query()
+            .with_required(Post::tags)
+            .order_by(Post::id.desc())
+    })
+    .await?;
+
+    let page = Post::query()
+        .with_where(Post::comments, first())
+        .order_by(Post::id)
+        .fast_paginate(5)
+        .page(2)
+        .await?;
+    let counts: Vec<usize> = page
+        .items()
+        .iter()
+        .map(|post| post.comments.iter().count())
+        .collect();
+    assert_eq!(counts, [1, 1, 0, 1, 1]);
+    Ok(())
+}
+
+#[laravel::test(app = app)]
 async fn joins_are_kept() -> laravel::Result<()> {
     assert_every_page_defers(|| {
         Post::query()

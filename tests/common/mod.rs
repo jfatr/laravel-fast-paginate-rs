@@ -47,6 +47,14 @@ pub struct Tag {
     pub posts: BelongsToMany<Post>,
 }
 
+/// A model keyed by a ULID, which laravel-rust 0.4 stores and binds in lowercase.
+#[model]
+pub struct Note {
+    pub id: laravel::str::Ulid,
+    pub title: String,
+    pub rank: i64,
+}
+
 db::migrations!(pub fn migrations = "tests/migrations");
 
 /// The application the behaviour tests run on, with 3 users, 40 posts, their comments and 2 tags:

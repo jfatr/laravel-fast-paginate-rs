@@ -11,12 +11,13 @@ The result is the same `Paginator` / `SimplePaginator` that the query's own `pag
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.3", features = ["database-sqlite"] }
-laravel-fast-paginate = "0.3"
+laravel = { package = "laravel-rust", version = "0.4", features = ["database-sqlite"] }
+laravel-fast-paginate = "0.4"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.3. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.3.x application. The crate's
+Requires Rust 1.99 and laravel-rust 0.4. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.4.x application. An application still on laravel-rust 0.3 stays on
+`laravel-fast-paginate = "0.3"` (0.3.1 on crates.io). The crate's
 `database-sqlite` (default), `database-postgres` and `database-mysql` features only matter when it
 is built on its own; an application already picks its driver on its own `laravel` dependency.
 
@@ -134,6 +135,8 @@ compile also takes the standard paginator, which reports the same error.
 | Ordering, filters, joins, scopes | ✓ | ✓ |
 | Rows that tie in the ordering, or no ordering | may differ from `paginate` | may differ from `paginate` (end the ordering with the key) |
 | Eager loads and aggregates (`with`, `withCount`) | ✓ | ✓ (`with`, `with_count`, `with_sum`, ...) |
+| Constrained eager loads (`with(['posts' => fn])`, `whereHas` + `with`) | ✓ | ✓ (`with_where`, `with_required`, `with_required_where`, `with_count_where`) |
+| String, UUID and ULID keys | ✓ | ✓ (ULID keys that laravel-rust 0.3 stored in uppercase don't match the lowercase keys that 0.4 binds on SQLite and PostgreSQL: such a page falls back to `paginate`) |
 | Fallback on `groupBy`, `having`, `union` | ✓ | ✓ |
 | Fallback on `distinct` | — | ✓ |
 | Fallback on an ordering by column position, including bracketed collations (`orderByRaw('3')`) | — | ✓ |
