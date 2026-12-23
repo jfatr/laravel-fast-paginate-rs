@@ -36,11 +36,11 @@
 //! like it (the PHP package falls back only when the alias has bindings), one that orders by a
 //! select alias; and, unlike it, one with `distinct`, a row lock, an ordering by a column
 //! position, raw SQL that the crate can't read exactly (a comment, for one), or so many bound
-//! values of its own that the page's keys wouldn't fit in the model query. So does a page whose row was deleted
-//! between the key query and the model query, so a page never comes back with fewer models than
-//! keys, and a page with a key stored as text that doesn't read back as the same text, such as a
-//! ULID that laravel-rust 0.3 stored in uppercase and 0.4 binds in lowercase, which could match
-//! another row.
+//! values of its own that the page's keys wouldn't fit in the model query. So does a page whose row
+//! was deleted between the key query and the model query, so a page never comes back with fewer
+//! models than keys, and a page with a key stored as text that doesn't read back as the same text,
+//! such as a ULID that laravel-rust 0.3 stored in uppercase and later versions bind in lowercase,
+//! which could match another row.
 //!
 //! Rows that tie in the ordering, or a query without one, come in whatever order the database
 //! picks, and the key-only query can pick another one than the full-row query of `paginate`: as in

@@ -47,7 +47,7 @@ pub struct Tag {
     pub posts: BelongsToMany<Post>,
 }
 
-/// A model keyed by a ULID, which laravel-rust 0.4 stores and binds in lowercase.
+/// A model keyed by a ULID, which laravel-rust stores and binds in lowercase since 0.4.
 #[model]
 pub struct Note {
     pub id: laravel::str::Ulid,

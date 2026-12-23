@@ -1,4 +1,4 @@
-//! Models keyed by a ULID, which laravel-rust 0.4 stores and binds in lowercase.
+//! Models keyed by a ULID, which laravel-rust stores and binds in lowercase since 0.4.
 
 #![allow(missing_docs)]
 
