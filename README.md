@@ -11,15 +11,16 @@ The result is the same `Paginator` / `SimplePaginator` that the query's own `pag
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.4", features = ["database-sqlite"] }
-laravel-fast-paginate = "0.4"
+laravel = { package = "laravel-rust", version = "0.5", features = ["database-sqlite"] }
+laravel-fast-paginate = "0.5"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.4. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.4.x application. `fast_paginate` takes any model key that binds as a
+Requires Rust 1.99 and laravel-rust 0.5. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.5.x application. `fast_paginate` takes any model key that binds as a
 value (`M::Key: Into<laravel::db::Value<'static>>`): an integer, a string, a `Uuid`, a `Ulid` or a
-`Newtype` over one of them, so a function generic over `M: Model` that calls it adds that bound. An application still on laravel-rust 0.3 stays on
-`laravel-fast-paginate = "0.3"` (0.3.1 on crates.io). The crate's
+`Newtype` over one of them, so a function generic over `M: Model` that calls it adds that bound.
+An application still on laravel-rust 0.4 stays on `laravel-fast-paginate = "0.4"`, and one on
+laravel-rust 0.3 on `"0.3"`. The crate's
 `database-sqlite` (default), `database-postgres` and `database-mysql` features only matter when it
 is built on its own; an application already picks its driver on its own `laravel` dependency.
 
@@ -100,8 +101,14 @@ followed by the queries of the eager loads (`with`, `with_count`, ...), as `pagi
 - When a key's row is gone by the model query (deleted in between), the page is fetched again with
   the standard paginator, so a page never has fewer models than its total and URLs promise.
 - So is a page with a key stored as text that doesn't read back as the same text: a ULID that
-  laravel-rust 0.3 stored in uppercase reads back, and binds, in lowercase in 0.4 (a UUID stored
+  laravel-rust 0.3 stored in uppercase reads back, and binds, in lowercase since 0.4 (a UUID stored
   in uppercase text, too), so the model query could miss its row or match another one.
+- Every query of a page is a `select`. laravel-rust 0.5 runs a query again when its connection
+  drops, which changes nothing in the database. Inside a transaction it repeats nothing, and the
+  page returns the error, as `paginate` does.
+- A text given to `similar_to` or `cosine_distance` (laravel-rust's `ai` feature) reaches each of
+  the page's queries, on the databases whose vectors laravel-rust supports. The framework caches
+  the text's embedding, so the extra query sends no other request to the provider.
 
 ### When it falls back to the standard paginator
 
@@ -162,7 +169,7 @@ compile also takes the standard paginator, which reports the same error.
 `scripts/check` runs every check a change must pass: formatting, clippy with `-D warnings`, the unit
 and integration tests (in-memory SQLite), doctests and docs. The same tests run on PostgreSQL or
 MySQL when a server URL is set, with the driver's feature and one thread (every test refreshes the
-one server database):
+one server database). PostgreSQL needs the pgvector extension, for the vector searches:
 
 ```sh
 POSTGRES_URL=postgres://postgres:postgres@localhost/fast_paginate \
@@ -172,4 +179,6 @@ MYSQL_URL=mysql://root:root@localhost/fast_paginate \
 ```
 
 The tests of SQLite's own SQL (an unordered query, `collate "nocase"`, a `0_3` position, a title
-that isn't text) always run on SQLite. See [`AGENTS.md`](AGENTS.md) for the conventions.
+that isn't text) always run on SQLite. `tests/lost_connection.rs`, which drops the connection in
+each query of a page, needs one of the servers and checks nothing on SQLite. See
+[`AGENTS.md`](AGENTS.md) for the conventions.

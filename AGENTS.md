@@ -17,7 +17,7 @@ the framework itself. Review every change against these rules.
 
 ## laravel-rust
 
-6. Depend on `laravel-rust` with a caret requirement (`version = "0.4"`), never an exact pin (`=0.4.x`):
+6. Depend on `laravel-rust` with a caret requirement (`version = "0.5"`), never an exact pin (`=0.5.x`):
    an exact pin cannot be combined with applications on a newer patch.
 7. Use the framework's public facade (`laravel::…`), never `laravel-rust-database` directly and never a
    `#[doc(hidden)]` item (`__name`). Today the crate needs none.
@@ -43,7 +43,8 @@ the framework itself. Review every change against these rules.
     variants) by their serialized JSON, and check from the recorded SQL whether the query deferred.
     The same tests run on PostgreSQL or MySQL when `POSTGRES_URL` or `MYSQL_URL` is set
     (`common::app`); the tests of SQLite's own SQL (an unordered query, `collate "nocase"`, `0_3`,
-    a non-text title) use `common::sqlite` and always run on SQLite.
+    a non-text title) use `common::sqlite` and always run on SQLite. PostgreSQL needs pgvector
+    (`tests/vector_search.rs`), and `tests/lost_connection.rs` checks nothing without a server.
 13. A change to the public API or to the fallback rules updates the README example and the comparison
     table with the PHP package.
 14. `Cargo.lock` stays committed, including for this library, so CI and advisory checks are reproducible.
