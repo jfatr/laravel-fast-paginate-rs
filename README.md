@@ -11,12 +11,14 @@ The result is the same `Paginator` / `SimplePaginator` that the query's own `pag
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.5", features = ["database-sqlite"] }
-laravel-fast-paginate = "0.5"
+laravel = { package = "laravel-rust", version = "0.7", features = ["database-sqlite"] }
+laravel-fast-paginate = "0.6"
 ```
 
-Requires Rust 1.99 and laravel-rust 0.5. The dependency on laravel-rust is a caret requirement,
-so it combines with any 0.5.x application. `fast_paginate` takes any model key that binds as a
+For Laravel Rust 0.5 applications, keep `laravel-fast-paginate` on the 0.5.x series.
+
+Requires Rust 1.99 and laravel-rust 0.7. The dependency on laravel-rust is a caret requirement,
+so it combines with any 0.7.x application. `fast_paginate` takes any model key that binds as a
 value (`M::Key: Into<laravel::db::Value<'static>>`): an integer, a string, a `Uuid`, a `Ulid` or a
 `Newtype` over one of them, so a function generic over `M: Model` that calls it adds that bound.
 An application still on laravel-rust 0.4 stays on `laravel-fast-paginate = "0.4"`, and one on
